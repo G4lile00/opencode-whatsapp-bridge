@@ -22,6 +22,14 @@ import type { InboundMessage } from "./types.js";
 export const WEBHOOK_PATH = "/webhooks/waha";
 export const MAX_TEXT_CHUNK = 4000;
 
+/** Erro tipado: mídia excede MEDIA_MAX_MB (contrato feat/media, A2). */
+export class MediaTooLargeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MediaTooLargeError";
+  }
+}
+
 export class WahaError extends Error {
   constructor(message: string, readonly status?: number) {
     super(message);
@@ -295,6 +303,38 @@ export class WahaClient {
    * `data.id`; sem id no payload → `id` ausente e o classificador cai no
    * fallback chatJid==self-chat (sem cache de eco).
    */
+  /**
+   * downloadMedia (A2): baixa mídia do WAHA. URL completa (`media.url` do
+   * payload, ex.: ".../api/files?file=...") OU caminho do file (o cliente
+   * monta GET /api/files?file=<path> — fonte WAHA 2026.11.1, FileController).
+   * Valida tamanho contra maxBytes (header content-length ANTES e bytes DEPOIS
+   * — defesa contra servidores sem/mentindo content-length). Timeout
+   * dedicado (default 30s) via AbortSignal. Retorna Buffer.
+   */
+  async downloadMedia(
+    ref: { url?: string; file?: string },
+    opts: { maxBytes: number; timeoutMs?: number },
+  ): Promise<Buffer> {
+    const raw = ref.url ?? (ref.file ? `${this.baseUrl}/api/files?file=${encodeURIComponent(ref.file)}` : "");
+    if (raw === "") throw new WahaError("downloadMedia: sem url nem file de mídia no payload");
+    const url = raw.startsWith("http") ? raw : `${this.baseUrl}${raw}`;
+    const timeoutMs = opts.timeoutMs ?? 30_000;
+    const res = await this.fetchImpl(url, {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new WahaError(`WAHA ${res.status} ao baixar mídia`, res.status);
+    const declared = Number.parseInt(res.headers.get("content-length") ?? "", 10);
+    if (Number.isFinite(declared) && declared > opts.maxBytes) {
+      throw new MediaTooLargeError(`mídia de ${declared} bytes excede o limite de ${opts.maxBytes}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > opts.maxBytes) {
+      throw new MediaTooLargeError(`mídia baixada (${buf.byteLength} bytes) excede o limite de ${opts.maxBytes}`);
+    }
+    return buf;
+  }
+
   async sendText(chatJid: string, text: string): Promise<{ id?: string }> {
     const json = (await this.requestJson("/api/sendText", {
       method: "POST",

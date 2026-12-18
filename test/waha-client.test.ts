@@ -7,9 +7,11 @@ import {
   chunkText,
   classifyWebhookBody,
   MAX_TEXT_CHUNK,
+  MediaTooLargeError,
   normalizeMessage,
   WahaAdapter,
   WahaClient,
+  WahaError,
   WEBHOOK_PATH,
 } from "../src/waha-client.js";
 import type { InboundMessage } from "../src/types.js";
@@ -422,4 +424,62 @@ describe("normalizeMessage — mídia (A1)", () => {
     });
     expect(viaData?.media).toEqual({ mimetype: "video/mp4", size: 42 });
   });
+});
+
+// ---- downloadMedia (A2): contrato GET /api/files mockado ----
+
+describe("WahaClient.downloadMedia (A2)", () => {
+  function makeClient(routes: Array<(url: string) => Response | undefined>) {
+    const cfg = makeConfig();
+    const { impl, calls } = fetchMock(routes.map((r) => (url: string) => r(url)));
+    return { client: new WahaClient(cfg, { fetchImpl: impl }), calls };
+  }
+
+  it("baixa por URL absoluta com X-Api-Key", async () => {
+    const bytes = Buffer.from("png-bytes");
+    const { client, calls } = makeClient([
+      (url) => (url.includes("/api/files?file=") ? new Response(bytes) : undefined),
+    ]);
+    const buf = await client.downloadMedia(
+      { url: "http://127.0.0.1:3000/api/files?file=abc%2Fimg.png" },
+      { maxBytes: 1024 },
+    );
+    expect(buf.toString()).toBe("png-bytes");
+    expect(calls[0]?.url).toContain("/api/files?file=");
+    expect((calls[0]?.init?.headers as Record<string, string>)["X-Api-Key"]).toBe("key");
+  });
+
+  it("monta GET /api/files?file= a partir do caminho relativo", async () => {
+    const { client, calls } = makeClient([(url) => (url.endsWith("/api/files?file=x.png") ? new Response(Buffer.from("z")) : undefined)]);
+    await client.downloadMedia({ file: "x.png" }, { maxBytes: 100 });
+    expect(calls[0]?.url.endsWith("/api/files?file=x.png")).toBe(true);
+  });
+
+  it("content-length acima do limite → MediaTooLargeError sem baixar corpo", async () => {
+    const { client } = makeClient([
+      () => new Response(Buffer.from("xxxxx"), { status: 200, headers: { "content-length": "99999" } }),
+    ]);
+    await expect(client.downloadMedia({ file: "big.png" }, { maxBytes: 10 })).rejects.toBeInstanceOf(MediaTooLargeError);
+  });
+
+  it("corpo maior que o limite (sem content-length confiável) → MediaTooLargeError", async () => {
+    const { client } = makeClient([() => new Response(Buffer.alloc(50, 1))]);
+    await expect(client.downloadMedia({ file: "big.png" }, { maxBytes: 10 })).rejects.toBeInstanceOf(MediaTooLargeError);
+  });
+
+  it("erro HTTP vira WahaError; sem url/file vira erro claro", async () => {
+    const { client } = makeClient([() => new Response("nope", { status: 404 })]);
+    await expect(client.downloadMedia({ file: "x" }, { maxBytes: 10 })).rejects.toBeInstanceOf(WahaError);
+    await expect(client.downloadMedia({}, { maxBytes: 10 })).rejects.toThrow(/sem url nem file/);
+  });
+
+  it("timeout estourado → erro (não fica pendurado)", async () => {
+    const cfg = makeConfig();
+    const slow = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 200));
+      return new Response(Buffer.from("late"));
+    }) as unknown as typeof fetch;
+    const client = new WahaClient(cfg, { fetchImpl: slow });
+    await expect(client.downloadMedia({ file: "x" }, { maxBytes: 10, timeoutMs: 10 })).rejects.toThrow();
+  }, 5000);
 });
