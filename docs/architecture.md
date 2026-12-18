@@ -131,6 +131,24 @@ de troca é `mediaPromptAddendum` + `prepareMedia` (bridge).
 (default `<dir do DB_PATH>/tmp`), `PROMPT_MEDIA_TIMEOUT_MS` (240000),
 `MEDIA_VIDEO_FRAMES` (3).
 
+**Áudio com transcrição local (WHISPER_ENABLED=1, opcional):** no
+`saveForPrompt`, mimetype `audio/*` passa por `transcribeAudio`
+(src/media.ts): `ffmpeg -y -i <audio> -ar 16000 -ac 1` → `media-<uuid>-pcm.wav`
+→ `whisper-cli -m <model> --language <lang> --output-txt -of <base>-pcm <wav>`
+→ `media-<uuid>-pcm.txt`, truncado a 4000 chars com marcador
+`[transcrição truncada]`. Cache simples: se o `.txt` já existe para o mesmo
+áudio, reaproveita (não re-spawna). Sucesso → `att.transcription` e o
+addendum vira `[Áudio recebido, transcrição: "..."]`. Falha (binário/modelo
+ausente, timeout SIGKILL, saída vazia) → `att.transcriptionError` e o
+addendum instrui o agente a avisar que não conseguiu ouvir (fallback
+explícito, nunca silêncio) — a transcrição é best-effort e NUNCA derruba o
+ciclo do prompt. Com `WHISPER_ENABLED=0` (default), o addendum antigo de
+áudio (pede transcrição ao agente) é preservado e nenhum processo é spawnado.
+Cleanup: os arquivos `-pcm.wav`/`-pcm.txt` seguem o padrão `media-<uuid>…`
+e o guard `MEDIA_BASENAME` os aceita — apagados junto com o anexo.
+Envs: `WHISPER_ENABLED` (0), `WHISPER_BIN`, `WHISPER_MODEL`,
+`WHISPER_TIMEOUT_MS` (120000), `WHISPER_LANGUAGE` (pt).
+
 ## Regras de grupo
 
 - Multi-chat: processa o grupo alvo + chats registrados no store + self-chat do dono. Sem `BOT_JID`, chats registrados são descartados (modo monousuário legado).

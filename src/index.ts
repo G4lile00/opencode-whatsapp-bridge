@@ -718,6 +718,16 @@ export async function main(opts: {
     tmpDir: config.mediaTmpDir,
     maxBytes: config.mediaMaxMb * 1024 * 1024,
     videoFrames: config.mediaVideoFrames,
+    // Transcrição de áudio (whisper.cpp): só habilitada com WHISPER_ENABLED=1.
+    // bin/model ausentes NÃO desabilitam — o addendum vira fallback explícito
+    // ("transcrição falhou") no chat em vez de silêncio.
+    whisper: {
+      enabled: config.whisper.enabled,
+      bin: config.whisper.bin ?? "",
+      model: config.whisper.model ?? "",
+      timeoutMs: config.whisper.timeoutMs,
+      language: config.whisper.language,
+    },
   });
   const bridge = startBridge({ config, store, adapter, opencode, permissions, commands, sentIds, media, logger });
   logger.info("bridge iniciado");

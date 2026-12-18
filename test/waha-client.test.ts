@@ -416,6 +416,47 @@ describe("normalizeMessage — mídia (A1)", () => {
     expect(msg?.media).toBeUndefined();
   });
 
+  it("formato real NOWEB: mimetype dentro de media.mimetype (top-level null), com caption", () => {
+    const msg = normalizeMessage({
+      payload: {
+        ...base,
+        body: "olha isso",
+        hasMedia: true,
+        mimetype: null,
+        media: { url: "http://localhost:3000/api/files/eduarda/abc.jpeg", filename: null, mimetype: "image/jpeg" },
+      },
+    });
+    expect(msg?.text).toBe("olha isso");
+    expect(msg?.media).toEqual({
+      mimetype: "image/jpeg",
+      url: "http://localhost:3000/api/files/eduarda/abc.jpeg",
+    });
+  });
+
+  it("formato real NOWEB sem caption: rótulo default + media com url", () => {
+    const msg = normalizeMessage({
+      payload: {
+        ...base,
+        body: "",
+        hasMedia: true,
+        mimetype: null,
+        media: { url: "http://localhost:3000/api/files/eduarda/def.jpeg", filename: null, mimetype: "image/jpeg" },
+      },
+    });
+    expect(msg?.text).toBe("[imagem] (image/jpeg)");
+    expect(msg?.media).toEqual({
+      mimetype: "image/jpeg",
+      url: "http://localhost:3000/api/files/eduarda/def.jpeg",
+    });
+  });
+
+  it("mimetype vazio em media.mimetype não conta como válido", () => {
+    const msg = normalizeMessage({
+      payload: { ...base, hasMedia: true, mimetype: null, media: { url: "http://x/y.jpeg", mimetype: "" } },
+    });
+    expect(msg?.media).toBeUndefined();
+  });
+
   it("size negativo/não numérico é descartado; _data é consultado como fallback", () => {
     const bad = normalizeMessage({ payload: { ...base, hasMedia: true, mimetype: "image/png", size: -5 } });
     expect(bad?.media).toEqual({ mimetype: "image/png" });

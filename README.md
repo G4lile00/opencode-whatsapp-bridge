@@ -148,10 +148,30 @@ Outros mimetypes recebem uma mensagem explicando os tipos aceitos.
 limite), `MEDIA_TMP_DIR`, `PROMPT_MEDIA_TIMEOUT_MS` (default 240000),
 `MEDIA_VIDEO_FRAMES` (default 3).
 
+**Transcrição de áudio local (opcional, whisper.cpp):**
+áudio pode ser transcrito localmente com [whisper.cpp](https://github.com/ggml-org/whisper.cpp) — sem
+nenhuma API externa (o conteúdo do áudio nunca sai da máquina). Pipeline:
+download → `ffmpeg -ar 16000 -ac 1` → `whisper-cli` → texto entra no prompt
+como `[Áudio recebido, transcrição: "..."]`. Se a transcrição falhar, o
+agente recebe instrução explícita de avisar que não conseguiu ouvir (nunca
+silêncio). Desligada por padrão (`WHISPER_ENABLED=0`).
+
+Requisitos:
+- binário `whisper-cli` compilado (testado com v1.9.x);
+- modelo `.ggml` baixado (recomendado: `ggml-small-q5_1.bin`, ~182 MB —
+  bom equilíbrio qualidade/velocidade para PT-BR);
+- ffmpeg no PATH.
+
+Envs: `WHISPER_ENABLED` (default `0`; `1`/`true` liga), `WHISPER_BIN`
+(caminho do `whisper-cli`), `WHISPER_MODEL` (caminho do `.ggml`),
+`WHISPER_TIMEOUT_MS` (default 120000), `WHISPER_LANGUAGE` (default `pt`).
+Exemplo: `WHISPER_ENABLED=1 WHISPER_BIN=~/Code/whisper.cpp/build/bin/whisper-cli
+WHISPER_MODEL=~/.local/share/wa-bridge/models/ggml-small-q5_1.bin`.
+
 **Limitações conhecidas:**
-- Áudio: o bridge envia o arquivo e instrui o agente a transcrever SE ele
-  tiver capability para isso; não há transcrição garantida (sem integração
-  com API externa de STT por enquanto).
+- Áudio sem whisper: o bridge envia o arquivo e instrui o agente a
+  transcrever SE ele tiver capability para isso; não há transcrição
+  garantida nesse caminho.
 - Vídeo: frames são keyframes em ordem de aparição, sem timestamp exato
   por frame; vídeos muito curtos podem gerar 1 frame.
 - Qualquer falha (download, tamanho, tipo, ffmpeg) responde com mensagem
@@ -170,7 +190,6 @@ limite), `MEDIA_TMP_DIR`, `PROMPT_MEDIA_TIMEOUT_MS` (default 240000),
 - **Automação/agendador:** quando o agente é acionado por automação (scheduler/cron, fora do ciclo prompt→resposta do bridge), o prompt cru é entregue **sem as partes/attachments** — o bridge não consegue repassar attachments nesse caminho (issue aberta).
 - **`/chats` exige store na WAHA:** o endpoint `/chats` da WAHA só funciona com o **store configurado**; a resolução `GROUP_NAME` → JID feita no boot depende dele. Sem store, configure `GROUP_JID` manualmente.
 - **WhatsApp não-oficial:** a WAHA (modo NOWEB) usa o protocolo web do WhatsApp de forma **não-oficial** — há risco real de **ban do número**. Use um número dedicado e rode tudo local (WAHA, bridge e `opencode serve` em `127.0.0.1`).
-- **Mídia em desenvolvimento:** mensagens com mídia (imagens, áudios etc.) ainda não são suportadas — trabalho em andamento na branch `feat/media` (não mergeada).
 
 ## Documentação
 

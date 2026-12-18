@@ -87,7 +87,7 @@ type WahaMediaFields = {
   filename?: unknown;
   size?: unknown;
   /** NOWEB: payload.media = { url: ".../api/files?file=..." } (FileController). */
-  media?: { url?: unknown } | null;
+  media?: { url?: unknown; mimetype?: unknown } | null;
   url?: unknown;
 };
 
@@ -115,7 +115,16 @@ export function normalizeMedia(
   // NOWEB também marca hasMedia dentro de _data em algumas versões.
   const data = (typeof payload._data === "object" && payload._data !== null ? payload._data : {}) as WahaMediaFields;
   const has = fields.hasMedia === true || data.hasMedia === true;
-  const mimetype = typeof fields.mimetype === "string" ? fields.mimetype : typeof data.mimetype === "string" ? data.mimetype : "";
+  // NOWEB real: mimetype vem DENTRO de media.mimetype (top-level é null).
+  const mediaObj = typeof fields.media === "object" && fields.media !== null ? fields.media : {};
+  const mimetype =
+    typeof fields.mimetype === "string" && fields.mimetype !== ""
+      ? fields.mimetype
+      : typeof data.mimetype === "string" && data.mimetype !== ""
+        ? data.mimetype
+        : typeof mediaObj.mimetype === "string" && mediaObj.mimetype !== ""
+          ? mediaObj.mimetype
+          : "";
   if (!has || mimetype === "") return undefined;
   const filename =
     typeof fields.filename === "string" && fields.filename !== ""

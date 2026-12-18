@@ -52,6 +52,25 @@ export type Config = {
   promptMediaTimeoutMs: number;
   /** Keyframes por vídeo (env MEDIA_VIDEO_FRAMES; default 3). */
   mediaVideoFrames: number;
+  /**
+   * Transcrição de áudio local via whisper.cpp (env WHISPER_*). Toggle
+   * default OFF: sem binário/modelo configurados o bridge mantém o
+   * comportamento atual (addendum pedindo transcrição ao agente).
+   */
+  whisper: WhisperConfig;
+};
+
+export type WhisperConfig = {
+  /** env WHISPER_ENABLED ("1"/"true" case-insensitive; default false). */
+  enabled: boolean;
+  /** env WHISPER_BIN — caminho do binário whisper-cli. */
+  bin?: string;
+  /** env WHISPER_MODEL — caminho do modelo .ggml. */
+  model?: string;
+  /** Timeout do whisper-cli em ms (env WHISPER_TIMEOUT_MS; default 120000). */
+  timeoutMs: number;
+  /** Idioma do áudio (env WHISPER_LANGUAGE; default "pt"). */
+  language: string;
 };
 
 export class ConfigError extends Error {
@@ -85,6 +104,13 @@ function intEnv(env: Record<string, string | undefined>, name: string, fallback:
     throw new ConfigError(`Variável ${name} deve ser inteiro positivo (valor: "${raw}")`);
   }
   return parsed;
+}
+
+/** Bool tolerante: "1"/"true" (case-insensitive) = true; resto/falta = false. */
+function boolEnv(env: Record<string, string | undefined>, name: string, fallback = false): boolean {
+  const raw = env[name]?.trim().toLowerCase();
+  if (!raw) return fallback;
+  return raw === "1" || raw === "true";
 }
 
 function expandHome(value: string): string {
@@ -175,6 +201,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const opencodeUsername = optional(env, "OPENCODE_USERNAME");
   const opencodePassword = optional(env, "OPENCODE_PASSWORD");
 
+  const whisperBin = optional(env, "WHISPER_BIN");
+  const whisperModel = optional(env, "WHISPER_MODEL");
   const config: Config = {
     wahaUrl: env.WAHA_URL?.trim() || "http://127.0.0.1:3000",
     wahaApiKey,
@@ -202,6 +230,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     ),
     promptMediaTimeoutMs: intEnv(env, "PROMPT_MEDIA_TIMEOUT_MS", 240_000),
     mediaVideoFrames: intEnv(env, "MEDIA_VIDEO_FRAMES", 3),
+    whisper: {
+      enabled: boolEnv(env, "WHISPER_ENABLED"),
+      timeoutMs: intEnv(env, "WHISPER_TIMEOUT_MS", 120_000),
+      language: env.WHISPER_LANGUAGE?.trim() || "pt",
+      ...(whisperBin ? { bin: whisperBin } : {}),
+      ...(whisperModel ? { model: whisperModel } : {}),
+    },
   };
   if (opencodeDirectory) config.opencodeDirectory = opencodeDirectory;
   if (opencodeUsername) config.opencodeUsername = opencodeUsername;
