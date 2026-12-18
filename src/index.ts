@@ -18,6 +18,7 @@ import pino from "pino";
 
 import { AdminCommands } from "./commands.js";
 import { startBridge, type OpenCodeClient, type PermissionAction, type PermissionHandler, type PromptPart } from "./bridge.js";
+import { MediaService } from "./media.js";
 import { loadConfig } from "./config.js";
 import { SentIds } from "./sent-ids.js";
 import { BridgeStore } from "./store.js";
@@ -667,7 +668,15 @@ export async function main(opts: {
       });
   });
 
-  const bridge = startBridge({ config, store, adapter, opencode, permissions, commands, sentIds, logger });
+  // Mídia (feat/media): WahaClient + MEDIA_TMP_DIR; timeout de download
+  // dedicado. Falhas viram mensagens claras no chat (nunca silêncio).
+  const media = new MediaService({
+    client,
+    tmpDir: config.mediaTmpDir,
+    maxBytes: config.mediaMaxMb * 1024 * 1024,
+    videoFrames: config.mediaVideoFrames,
+  });
+  const bridge = startBridge({ config, store, adapter, opencode, permissions, commands, sentIds, media, logger });
   logger.info("bridge iniciado");
   return {
     stop: async () => {
