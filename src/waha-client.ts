@@ -72,6 +72,55 @@ export function chunkText(text: string, max: number = MAX_TEXT_CHUNK): string[] 
   return chunks;
 }
 
+/** Campos de mídia do payload WAHA (NOWEB): hasMedia + mimetype/filename/size. */
+type WahaMediaFields = {
+  hasMedia?: unknown;
+  mimetype?: unknown;
+  filename?: unknown;
+  size?: unknown;
+};
+
+/** Rótulo default por família de mimetype (sem caption no WhatsApp). */
+export function defaultMediaLabel(mimetype: string): string {
+  const family = mimetype.split("/")[0] ?? "";
+  const labels: Record<string, string> = {
+    image: "[imagem]",
+    audio: "[áudio]",
+    video: "[vídeo]",
+    application: "[arquivo]",
+  };
+  return labels[family] ?? "[mídia]";
+}
+
+/**
+ * Normaliza mídia do payload WAHA para o campo opcional `media` de
+ * InboundMessage. Sem hasMedia verdadeiro ou sem mimetype → undefined
+ * (mensagem só texto, compatível com chamadas existentes).
+ */
+export function normalizeMedia(
+  payload: Record<string, unknown>,
+): InboundMessage["media"] | undefined {
+  const fields = payload as WahaMediaFields;
+  // NOWEB também marca hasMedia dentro de _data em algumas versões.
+  const data = (typeof payload._data === "object" && payload._data !== null ? payload._data : {}) as WahaMediaFields;
+  const has = fields.hasMedia === true || data.hasMedia === true;
+  const mimetype = typeof fields.mimetype === "string" ? fields.mimetype : typeof data.mimetype === "string" ? data.mimetype : "";
+  if (!has || mimetype === "") return undefined;
+  const filename =
+    typeof fields.filename === "string" && fields.filename !== ""
+      ? fields.filename
+      : typeof data.filename === "string" && data.filename !== ""
+        ? data.filename
+        : undefined;
+  const sizeRaw = typeof fields.size === "number" ? fields.size : typeof data.size === "number" ? data.size : undefined;
+  const size = sizeRaw !== undefined && Number.isFinite(sizeRaw) && sizeRaw >= 0 ? sizeRaw : undefined;
+  return {
+    mimetype,
+    ...(filename !== undefined ? { filename } : {}),
+    ...(size !== undefined ? { size } : {}),
+  };
+}
+
 /**
  * Normaliza o payload de mensagem do WAHA (NOWEB/spike A2) para InboundMessage.
  * Aceita envelope {event, payload} ou o WAMessage cru. NÃO filtra fromMe nem
@@ -97,13 +146,18 @@ export function normalizeMessage(raw: unknown): InboundMessage | null {
   const timestampRaw = typeof payload.timestamp === "number" ? payload.timestamp : Date.now();
   // Baileys/WAHA costuma mandar segundos; timestamp ms tem 13 dígitos.
   const timestamp = timestampRaw < 1e12 ? timestampRaw * 1000 : timestampRaw;
+  const rawText = typeof payload.body === "string" ? payload.body : "";
+  const media = normalizeMedia(payload);
+  // Caption vira o texto; sem caption → rótulo default com mimetype.
+  const text = rawText !== "" ? rawText : media ? `${defaultMediaLabel(media.mimetype)} (${media.mimetype})` : "";
   return {
     id: typeof payload.id === "string" ? payload.id : "",
     chatJid: payload.from,
     senderJid,
     fromMe,
-    text: typeof payload.body === "string" ? payload.body : "",
+    text,
     timestamp,
+    ...(media !== undefined ? { media } : {}),
   };
 }
 

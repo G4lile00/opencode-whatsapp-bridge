@@ -377,3 +377,49 @@ describe("WahaAdapter (ChannelAdapter)", () => {
     expect(client.webhookBoundPort).toBe(0);
   });
 });
+
+// ---- Mídia (ciclo feat/media, A1): normalização hasMedia/mimetype ----
+
+describe("normalizeMessage — mídia (A1)", () => {
+  const base = { id: "M1", from: "1203630@g.us", participant: "559999999999@s.whatsapp.net", fromMe: false, timestamp: 1797564318 };
+
+  it("com mídia e caption: caption vira text e media é preenchida", () => {
+    const msg = normalizeMessage({
+      payload: { ...base, body: "olha isso", hasMedia: true, mimetype: "image/png", filename: "foto.png", size: 1234 },
+    });
+    expect(msg?.text).toBe("olha isso");
+    expect(msg?.media).toEqual({ mimetype: "image/png", filename: "foto.png", size: 1234 });
+  });
+
+  it("com mídia sem caption: rótulo default com mimetype", () => {
+    const msg = normalizeMessage({ payload: { ...base, hasMedia: true, mimetype: "image/jpeg" } });
+    expect(msg?.text).toBe("[imagem] (image/jpeg)");
+    expect(msg?.media).toEqual({ mimetype: "image/jpeg" });
+  });
+
+  it("tipos variados: áudio/vídeo/pdf têm rótulos próprios", () => {
+    expect(normalizeMessage({ payload: { ...base, hasMedia: true, mimetype: "audio/ogg; codec=opus" } })?.text).toContain("[áudio]");
+    expect(normalizeMessage({ payload: { ...base, hasMedia: true, mimetype: "video/mp4" } })?.text).toContain("[vídeo]");
+    expect(normalizeMessage({ payload: { ...base, hasMedia: true, mimetype: "application/pdf" } })?.text).toContain("[arquivo]");
+  });
+
+  it("hasMedia true mas sem mimetype → sem media (não anexa lixo)", () => {
+    const msg = normalizeMessage({ payload: { ...base, hasMedia: true, body: "oi" } });
+    expect(msg?.media).toBeUndefined();
+    expect(msg?.text).toBe("oi");
+  });
+
+  it("sem hasMedia → sem media (compatível com mensagens antigas)", () => {
+    const msg = normalizeMessage({ payload: { ...base, body: "texto puro" } });
+    expect(msg?.media).toBeUndefined();
+  });
+
+  it("size negativo/não numérico é descartado; _data é consultado como fallback", () => {
+    const bad = normalizeMessage({ payload: { ...base, hasMedia: true, mimetype: "image/png", size: -5 } });
+    expect(bad?.media).toEqual({ mimetype: "image/png" });
+    const viaData = normalizeMessage({
+      payload: { ...base, _data: { hasMedia: true, mimetype: "video/mp4", size: 42 } },
+    });
+    expect(viaData?.media).toEqual({ mimetype: "video/mp4", size: 42 });
+  });
+});

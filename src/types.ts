@@ -13,6 +13,13 @@ export type InboundMessage = {
   fromMe: boolean;
   text: string;
   timestamp: number;
+  /**
+   * Mídia anexa (mídia, ciclo feat/media). Ausente = mensagem só texto.
+   * `text` carrega a caption quando existe; sem caption o adapter põe um
+   * rótulo default (ex.: "[imagem]"). NUNCA influencia permissões — mídia é
+   * conteúdo do prompt e segue as mesmas regras de dono/chat.
+   */
+  media?: { mimetype: string; filename?: string; size?: number };
 };
 
 export type OutboundMessage = {
