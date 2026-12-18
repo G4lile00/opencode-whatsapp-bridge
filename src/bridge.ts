@@ -18,6 +18,14 @@ import { isSelfChat, type Config } from "./config.js";
 import type { BridgeStore } from "./store.js";
 import { SentIds, classifyFromMe as classifyFromMeSentIds, type FromMeClass as SentFromMeClass } from "./sent-ids.js";
 import type { InboundMessage, PermissionDecision, PermissionEvent, PermissionMode } from "./types.js";
+import {
+  MediaService,
+  mediaFallbackMessage,
+  mediaPromptAddendum,
+  MediaUnsupportedError,
+  type MediaAttachment,
+} from "./media.js";
+import { MediaTooLargeError } from "./waha-client.js";
 
 // ---- Contratos de injeção (implementados por outros módulos) ----
 
@@ -36,8 +44,16 @@ export interface OpenCodeClient {
   createSession(opts: { permissionAction: PermissionAction; directory?: string }): Promise<{
     sessionID: string;
   }>;
-  /** Envia parts de texto; retorna as parts da resposta do assistente. */
-  prompt(sessionID: string, parts: Array<{ type: "text"; text: string }>): Promise<PromptPart[]>;
+  /**
+   * Envia parts de texto; retorna as parts da resposta do assistente.
+   * `opts.timeoutMs` (feat/media): sobrescreve o timeout do construtor
+   * (prompt com mídia usa PROMPT_MEDIA_TIMEOUT_MS, maior).
+   */
+  prompt(
+    sessionID: string,
+    parts: Array<{ type: "text"; text: string }>,
+    opts?: { timeoutMs?: number },
+  ): Promise<PromptPart[]>;
   /**
    * Opcional: registra sessionID como "própria" no cliente real (filtro do
    * stream SSE global). Usado no REUSO de sessão persistida no store — após
@@ -135,6 +151,12 @@ export type CommandContext = { chatJid: string; senderJid: string; isOwner: bool
 /** Resultado do router de comandos (contrato do ciclo 2, passo B2). */
 export type CommandResult = { handled: boolean; reply?: string };
 
+/**
+ * Serviço de mídia injetável (feat/media, A4). Pick de MediaService para o
+ * bridge não acoplar ao WahaClient (mockável nos testes).
+ */
+export type MediaBridgeService = Pick<MediaService, "saveForPrompt" | "cleanup">;
+
 /** Chat registrado no store (shape de store.listChats — ciclo 2). */
 export type RegisteredChat = { chatJid: string; kind?: string; name?: string };
 
@@ -201,6 +223,12 @@ export function startBridge(deps: {
   opencode: OpenCodeClient;
   permissions?: PermissionHandler;
   commands?: { handleCommand(text: string, ctx: CommandContext): Promise<CommandResult> };
+  /**
+   * Serviço de mídia (feat/media, A4). Implementação real: MediaService
+   * (src/media.ts, WahaClient + MEDIA_TMP_DIR). Ausente → mídia recebida
+   * vira mensagem "suporte não habilitado" (nunca silêncio).
+   */
+  media?: MediaBridgeService;
   /** Instância de SentIds (src/sent-ids.ts): `isEcho` classifica o eco no
    *  webhook; `record` é chamado pelo bridge nos ids retornados por cada
    *  sendMessage (resposta, pergunta de permissão, avisos). Ausente = sem
@@ -209,6 +237,7 @@ export function startBridge(deps: {
   logger?: Logger;
 }): BridgeHandle {
   const { config, store, adapter, opencode, permissions, commands, sentIds, logger } = deps;
+  const media = deps.media;
   const groupJid = config.groupJid;
   const ownerJids = config.ownerJids;
 
@@ -307,12 +336,70 @@ export function startBridge(deps: {
 
   const EMPTY_REPLY_TEXT = "OpenCode respondeu sem conteúdo de texto — verifique os logs do bridge.";
 
-  function enqueueOwnerPrompt(text: string, chatJid: string): void {
+  /**
+   * Mídia (feat/media, A4/A5): prepara o anexo ANTES do prompt. A mídia
+   * chega aqui só DEPOIS das regras de permissão/chat (nunca pula
+   * GroupPermissionHandler/PERMISSION_MODE). Falha tipada → fallback com
+   * mensagem clara no chat e SEM prompt (nunca silêncio).
+   */
+  async function prepareMedia(
+    msg: InboundMessage,
+  ): Promise<{ attachment: MediaAttachment; promptText: string } | null> {
+    if (msg.media === undefined) return { attachment: null as unknown as MediaAttachment, promptText: msg.text };
+    if (media === undefined) {
+      logger?.warn({ chatJid: msg.chatJid, id: msg.id }, "mídia recebida sem serviço de mídia configurado");
+      await sendTo(msg.chatJid, mediaFallbackMessage("disabled"));
+      return null;
+    }
+    try {
+      const attachment = await media.saveForPrompt(msg);
+      logger?.info(
+        { chatJid: msg.chatJid, id: msg.id, path: attachment.path, frames: attachment.frames?.length ?? 0 },
+        "mídia salva para prompt",
+      );
+      return { attachment, promptText: msg.text + mediaPromptAddendum(attachment) };
+    } catch (err) {
+      if (err instanceof MediaTooLargeError) {
+        logger?.warn({ err, chatJid: msg.chatJid }, "mídia excede limite de tamanho");
+        await sendTo(msg.chatJid, mediaFallbackMessage("large", config.mediaMaxMb + " MB"));
+      } else if (err instanceof MediaUnsupportedError) {
+        logger?.warn({ err, chatJid: msg.chatJid }, "mídia com tipo não suportado");
+        await sendTo(msg.chatJid, mediaFallbackMessage("unsupported", err.mimetype));
+      } else if (err instanceof Error && err.message.includes("ffmpeg")) {
+        logger?.warn({ err, chatJid: msg.chatJid }, "falha na extração de frames de vídeo");
+        await sendTo(msg.chatJid, mediaFallbackMessage("video", err.message.slice(0, 120)));
+      } else {
+        logger?.warn({ err, chatJid: msg.chatJid }, "falha ao baixar mídia");
+        await sendTo(msg.chatJid, mediaFallbackMessage("download"));
+      }
+      return null;
+    }
+  }
+
+  function enqueueOwnerPrompt(
+    text: string,
+    chatJid: string,
+    mediaInfo?: { attachment: MediaAttachment; promptText: string },
+  ): void {
+    const attachment = mediaInfo?.attachment ?? null;
+    const promptText = mediaInfo?.promptText ?? text;
+    const promptTimeoutMs = attachment !== null ? config.promptMediaTimeoutMs : undefined;
     queue = queue
       .then(() => ensureSession(chatJid))
       .then((sessionID) =>
-        opencode.prompt(sessionID, [{ type: "text", text }]).then((parts) => ({ sessionID, parts })),
+        opencode
+          .prompt(
+            sessionID,
+            [{ type: "text", text: promptText }],
+            promptTimeoutMs !== undefined ? { timeoutMs: promptTimeoutMs } : undefined,
+          )
+          .then((parts) => ({ sessionID, parts })),
       )
+      .finally(() => {
+        // Limpeza (A6): após o ciclo (resposta, timeout ou erro), apaga o
+        // arquivo/frames do tmp — guard do MediaService impede path traversal.
+        if (attachment !== null) media?.cleanup(MediaService.pathsOf(attachment));
+      })
       .then(({ sessionID, parts }) => {
         const reply = extractReplyText(parts);
         if (reply) {
@@ -435,7 +522,11 @@ export function startBridge(deps: {
         return;
       }
       logger?.info({ chatJid: msg.chatJid, texto: msg.text.slice(0, 80) }, "prompt de chat-only aceito");
-      enqueueOwnerPrompt(msg.text, msg.chatJid);
+      // Mídia (A4): anexo preparado DEPOIS das regras de permissão/chat.
+      void prepareMedia(msg).then((prepared) => {
+        if (prepared === null) return;
+        enqueueOwnerPrompt(msg.text, msg.chatJid, prepared);
+      });
       return;
     }
 
@@ -480,7 +571,10 @@ export function startBridge(deps: {
     }
 
     logger?.info({ chatJid: msg.chatJid, texto: msg.text.slice(0, 80) }, "prompt do dono aceito");
-    enqueueOwnerPrompt(msg.text, msg.chatJid);
+    void prepareMedia(msg).then((prepared) => {
+      if (prepared === null) return;
+      enqueueOwnerPrompt(msg.text, msg.chatJid, prepared);
+    });
   }
 
   adapter.onMessage(handleMessage);
