@@ -177,3 +177,19 @@ describe("BridgeStore owners/chats (ciclo 2)", () => {
     expect(store.listRecentAlwaysRules()).toHaveLength(3);
   });
 });
+
+describe("BridgeStore deleteSession (/reload)", () => {
+  it("remove sessão existente → true; inexistente → false; getSession null após delete", () => {
+    const store = new BridgeStore(path.join(mkdtempSync(path.join(tmpdir(), "wa-store-del-")), "bridge.sqlite3"));
+    try {
+      store.upsertSession("c-del@s.whatsapp.net", "ses-del");
+      expect(store.getSession("c-del@s.whatsapp.net")?.sessionId).toBe("ses-del");
+      expect(store.deleteSession("c-del@s.whatsapp.net")).toBe(true);
+      expect(store.getSession("c-del@s.whatsapp.net")).toBeNull();
+      // idempotente: segunda remoção não encontra nada
+      expect(store.deleteSession("c-del@s.whatsapp.net")).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+});

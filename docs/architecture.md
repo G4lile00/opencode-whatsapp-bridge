@@ -159,7 +159,9 @@ Envs: `WHISPER_ENABLED` (0), `WHISPER_BIN`, `WHISPER_MODEL`,
 
 ### Comandos `/` (só dono)
 
-`/help` · `/status` · `/owners` · `/add-owner <jid|número>` · `/remove-owner <jid|número>` · `/chats` · `/add-chat <número> [nome]` · `/remove-chat <número|nome>` · `/groups` · `/add-group <nome>` · `/remove-group <nome>` · `/permissions` · `/revoke [padrão]`
+`/help` · `/status` · `/owners` · `/add-owner <jid|número>` · `/remove-owner <jid|número>` · `/chats` · `/add-chat <número> [nome]` · `/remove-chat <número|nome>` · `/groups` · `/add-group <nome>` · `/remove-group <nome>` · `/permissions` · `/revoke [padrão]` · `/reload`
+
+`/reload` apaga o mapping chat→sessão no store DENTRO da fila de prompts (depois dos jobs já enfileirados, que usam a sessão antiga); o próximo prompt cria sessão nova no OpenCode — útil quando agentes em `~/.config/opencode/agents/*.md` mudaram (sessões abas mantêm o system prompt antigo).
 
 ## Fluxo de permissão (modo ask)
 

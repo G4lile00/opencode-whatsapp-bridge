@@ -111,6 +111,7 @@ wa-bridge permissions revoke <padrão> # revoga regras SEMPRE que casam o padrã
 /remove-group <nome>           remove grupo
 /permissions                   lista regras SEMPRE
 /revoke [padrão]               revoga regra SEMPRE
+/reload                        recarrega a sessão do chat (contexto novo)
 ```
 
 ### Aprovação no grupo

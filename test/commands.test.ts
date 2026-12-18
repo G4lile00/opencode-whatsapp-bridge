@@ -160,3 +160,78 @@ describe("AdminCommands", () => {
     expect((await commands.handleCommand("/foo", makeCtx())).reply).toContain("desconhecido");
   });
 });
+
+describe("AdminCommands /reload", () => {
+  let dir: string;
+  let store: BridgeStore;
+  let calls: string[];
+  let reloadSession: (chatJid: string) => Promise<string>;
+
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), "wa-bridge-reload-"));
+    store = new BridgeStore(path.join(dir, "bridge.sqlite3"));
+    store.addOwner("5511999999999@s.whatsapp.net");
+    calls = [];
+    reloadSession = async (chatJid) => {
+      calls.push(chatJid);
+      return "🔄 Sessão recarregada — próximo prompt abre contexto novo";
+    };
+  });
+
+  afterEach(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function make(deps: { reloadSession?: (chatJid: string) => Promise<string> } = {}) {
+    return new AdminCommands({
+      store,
+      waha: { listChats: async () => [] },
+      config: fakeConfig,
+      reloadSession,
+      ...deps,
+    });
+  }
+
+  it("dono: executa reloadSession(chatJid) e devolve a confirmação", async () => {
+    const res = await make().handleCommand("/reload", makeCtx());
+    expect(calls).toEqual([makeCtx().chatJid]);
+    expect(res).toEqual({ handled: true, reply: "🔄 Sessão recarregada — próximo prompt abre contexto novo" });
+  });
+
+  it("não-dono: DENIED_REPLY e reloadSession NÃO é chamada", async () => {
+    const res = await make().handleCommand("/reload", makeCtx({ isOwner: false, senderJid: "777@lid" }));
+    expect(res).toEqual({ handled: true, reply: "Apenas o dono pode usar comandos." });
+    expect(calls).toEqual([]);
+  });
+
+  it("argumento extra é aceito e ignorado (mesmo comportamento)", async () => {
+    const res = await make().handleCommand("/reload agora force", makeCtx());
+    expect(calls).toEqual([makeCtx().chatJid]);
+    expect(res.handled).toBe(true);
+    expect(res.reply).toContain("Sessão recarregada");
+  });
+
+  it("sem reloadSession nas deps: reply de erro claro (opcional-nullable)", async () => {
+    const res = await make({ reloadSession: undefined }).handleCommand("/reload", makeCtx());
+    expect(res.handled).toBe(true);
+    expect(res.reply).toContain("indisponível");
+    expect(calls).toEqual([]);
+  });
+
+  it("reloadSession rejeita → reply de erro claro, sem crash", async () => {
+    const res = await make({
+      reloadSession: async () => {
+        throw new Error("boom");
+      },
+    }).handleCommand("/reload", makeCtx());
+    expect(res.handled).toBe(true);
+    expect(res.reply).toContain("Erro");
+    expect(res.reply).toContain("boom");
+  });
+
+  it("/help lista /reload", async () => {
+    const res = await make().handleCommand("/help", makeCtx());
+    expect(res.reply).toContain("/reload");
+  });
+});

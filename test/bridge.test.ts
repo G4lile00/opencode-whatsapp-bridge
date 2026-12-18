@@ -1,5 +1,5 @@
 // Testes do bridge core — caminho crítico do MVP (B3).
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -1034,5 +1034,106 @@ describe("startBridge — mídia (A4/A5)", () => {
     expect(oc.prompts[0]!.text).toContain("media-123e4567");
     oc.resolvePrompt("ok");
     await flush();
+  });
+});
+
+describe("reloadSession (startBridge — /reload)", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "wa-bridge-reload-"));
+  });
+
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function makeStore() {
+    return new BridgeStore(join(tmpDir, `db-${Math.random().toString(36).slice(2)}.sqlite3`));
+  }
+
+  it("job roda NA FILA: remove só DEPOIS do prompt em execução; próximo prompt cria sessão nova", async () => {
+    const cfg = makeConfig();
+    const store = makeStore();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const handle = startBridge({ config: cfg, store, adapter, opencode: oc.opencode, logger: makeFakeLogger() });
+
+    // prompt 1 enfileirado (pendendo no fake do opencode)
+    feed(msg({ id: "p1", text: "prompt um" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(store.getSession(cfg.groupJid)?.sessionId).toBe("sess-1");
+
+    // /reload enquanto o prompt 1 está "em execução"
+    const reloadPromise = handle.reloadSession(cfg.groupJid);
+    await new Promise((r) => setTimeout(r, 20));
+    // NÃO removeu ainda: fila ocupada com o prompt 1 (sessão antiga preservada)
+    expect(store.getSession(cfg.groupJid)?.sessionId).toBe("sess-1");
+    expect(oc.created).toHaveLength(1);
+
+    // prompt 1 termina → o job de reload roda em seguida (na cadeia da fila)
+    oc.resolvePrompt("resp 1");
+    await vi.waitFor(() => expect(sent.some((s) => s.text === "resp 1")).toBe(true));
+    const reply = await reloadPromise;
+    expect(reply).toBe("🔄 Sessão recarregada — próximo prompt abre contexto novo");
+    expect(store.getSession(cfg.groupJid)).toBeNull();
+
+    // próximo prompt: ensureSession não acha mapping → SESSÃO NOVA
+    feed(msg({ id: "p2", text: "prompt dois" }));
+    await vi.waitFor(() => expect(oc.created).toHaveLength(2));
+    expect(oc.prompts[1]?.sessionID).toBe("sess-2");
+    oc.resolvePrompt("resp 2");
+    await vi.waitFor(() => expect(sent.some((s) => s.text === "resp 2")).toBe(true));
+  });
+
+  it("sem sessão para o chat: mensagem de 'nenhuma sessão ativa'", async () => {
+    const cfg = makeConfig();
+    const store = makeStore();
+    const { adapter } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const logger = makeFakeLogger();
+    const handle = startBridge({ config: cfg, store, adapter, opencode: oc.opencode, logger });
+
+    const reply = await handle.reloadSession("nao-existe@s.whatsapp.net");
+    expect(reply).toBe("🔄 Nenhuma sessão ativa para este chat — próximo prompt criará uma nova");
+    expect(logger.info).toHaveBeenCalledWith(expect.objectContaining({ chatJid: "nao-existe@s.whatsapp.net" }), expect.any(String));
+  });
+
+  it("erro do store relança (commands.ts transforma em reply de erro)", async () => {
+    const cfg = makeConfig();
+    const store = makeStore();
+    const { adapter } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const handle = startBridge({ config: cfg, store, adapter, opencode: oc.opencode });
+    vi.spyOn(store, "deleteSession").mockImplementation(() => {
+      throw new Error("db quebrado");
+    });
+    await expect(handle.reloadSession(cfg.groupJid)).rejects.toThrow("db quebrado");
+    // fila continua viva para jobs seguintes (spy removido)
+    vi.restoreAllMocks();
+    const reply = await handle.reloadSession("outro@s.whatsapp.net");
+    expect(reply).toContain("Nenhuma sessão ativa");
+  });
+
+  it("integração: /reload via AdminCommands REAL injetado no startBridge responde ao chat", async () => {
+    const cfg = makeConfigMultiChat();
+    const store = makeStore();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const commands = new AdminCommands({
+      store,
+      waha: { listChats: async () => [] },
+      config: cfg,
+      // wiring igual ao index.ts: hook mutável preenchido após startBridge
+      reloadSession: (chatJid) => hook.fn!(chatJid),
+    });
+    const hook: { fn?: (chatJid: string) => Promise<string> } = {};
+    const handle = startBridge({ config: cfg, store, adapter, opencode: oc.opencode, commands, logger: makeFakeLogger() });
+    hook.fn = handle.reloadSession;
+
+    const SELF_CHAT_JID = "559999999999@s.whatsapp.net";
+    feed({ id: "w-reload", chatJid: SELF_CHAT_JID, senderJid: SELF_CHAT_JID, fromMe: true, text: "/reload", timestamp: Date.now() });
+    await vi.waitFor(() => expect(sent.some((s) => s.text.includes("Sessão recarregada") || s.text.includes("Nenhuma sessão"))).toBe(true));
+    expect(oc.prompts).toHaveLength(0); // comando não vira prompt
   });
 });

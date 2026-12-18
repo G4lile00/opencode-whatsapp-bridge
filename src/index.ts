@@ -675,11 +675,19 @@ export async function main(opts: {
   // Anti-eco por id (ciclo 2): todo sendMessage do bridge grava os ids
   // retornados pelo WAHA (POST /api/sendText → WAMessage.id) no cache.
   const sentIds = new SentIds();
-  // Comandos de administração do dono (/owners, /chats, /status, …).
+  // Comandos de administração do dono (/owners, /chats, /status, /reload…).
+  // reloadSession vive no bridge (cadeia da fila de prompts) — late binding:
+  // o hook é preenchido assim que startBridge devolve o handle.
+  const reloadHook: { fn?: (chatJid: string) => Promise<string> } = {};
   const commands = new AdminCommands({
     store,
     waha: { listChats: () => client.listChats() },
     config,
+    reloadSession: (chatJid) => {
+      const fn = reloadHook.fn;
+      if (fn === undefined) return Promise.reject(new Error("reload indisponível nesta build"));
+      return fn(chatJid);
+    },
   });
 
   // Entrega de retorno FORA do ciclo prompt→resposta (bug 2026-12-18): o
@@ -730,6 +738,7 @@ export async function main(opts: {
     },
   });
   const bridge = startBridge({ config, store, adapter, opencode, permissions, commands, sentIds, media, logger });
+  reloadHook.fn = bridge.reloadSession;
   logger.info("bridge iniciado");
   return {
     stop: async () => {

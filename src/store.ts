@@ -194,6 +194,11 @@ export class BridgeStore {
     return this.getSession(chatJid);
   }
 
+  /** true se removeu (0 = não havia sessão para o chat). Usado pelo /reload. */
+  deleteSession(chatJid: string): boolean {
+    return this.db.prepare("DELETE FROM sessions WHERE chat_jid = ?").run(chatJid).changes > 0;
+  }
+
   // ---- regras SEMPRE ----
 
   addAlwaysRule(tool: string, pattern: string): void {

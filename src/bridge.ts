@@ -95,7 +95,16 @@ export interface PermissionHandler {
   hasPending?(): boolean;
 }
 
-export type BridgeHandle = { stop(): Promise<void> };
+export type BridgeHandle = {
+  stop(): Promise<void>;
+  /**
+   * /reload: recarrega a sessão do chat — roda NA CADEIA DA FILA de prompts,
+   * ou seja, só executa depois dos prompts já enfileirados (que usam a sessão
+   * antiga). O PRÓXIMO prompt cria sessão nova (ensureSession não acha o
+   * mapping → createSession). Retorna a confirmação para o router de comandos.
+   */
+  reloadSession(chatJid: string): Promise<string>;
+};
 
 // ---- Helpers ----
 
@@ -588,7 +597,28 @@ export function startBridge(deps: {
     throw err;
   });
 
+  // ---- /reload ----
+  const RELOAD_REMOVED = "🔄 Sessão recarregada — próximo prompt abre contexto novo";
+  const RELOAD_NONE = "🔄 Nenhuma sessão ativa para este chat — próximo prompt criará uma nova";
+
+  function reloadSession(chatJid: string): Promise<string> {
+    // Job na CADEIA da fila: só roda depois dos prompts já enfileirados (que
+    // usam a sessão antiga). Erro relança para o router virar reply de erro —
+    // mas a fila continua viva para os jobs seguintes.
+    const job = queue.then(() => {
+      const removed = store.deleteSession(chatJid);
+      logger?.info({ chatJid, removed }, "sessão recarregada (/reload)");
+      return removed;
+    });
+    queue = job.then(
+      () => {},
+      () => {},
+    );
+    return job.then((removed) => (removed ? RELOAD_REMOVED : RELOAD_NONE));
+  }
+
   return {
     stop: () => adapter.stop(),
+    reloadSession,
   };
 }

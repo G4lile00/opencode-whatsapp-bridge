@@ -27,6 +27,12 @@ export type AdminCommandsDeps = {
   store: BridgeStore;
   waha: CommandsWaha;
   config: Config;
+  /**
+   * /reload: recarrega a sessão do chat (injetada pelo bridge — roda NA
+   * FILA de prompts). Opcional: build sem wiring responde erro claro em vez
+   * de quebrar.
+   */
+  reloadSession?: (chatJid: string) => Promise<string>;
 };
 
 const DENIED_REPLY = "Apenas o dono pode usar comandos.";
@@ -64,6 +70,7 @@ const HELP = [
   "/status — status geral",
   "/permissions — regras SEMPRE",
   "/revoke [padrão]",
+  "/reload — recarrega a sessão do chat (contexto novo)",
   "/help",
 ].join("\n");
 
@@ -104,12 +111,31 @@ export class AdminCommands {
         return { handled: true, reply: await this.replyStatus() };
       case "permissions":
         return { handled: true, reply: this.replyPermissions() };
+      case "reload": {
+        // Argumento extra é aceito e IGNORADO (sem semântica inventada).
+        return { handled: true, reply: await this.reload(ctx.chatJid) };
+      }
       case "revoke": {
         const pattern = args.join(" ").trim();
         return { handled: true, reply: this.revoke(pattern) };
       }
       default:
         return { handled: true, reply: "Comando desconhecido. Use /help." };
+    }
+  }
+
+  // ---- reload ----
+
+  private async reload(chatJid: string): Promise<string> {
+    const reloadSession = this.deps.reloadSession;
+    if (reloadSession === undefined) {
+      return "Reload indisponível nesta build — atualize o bridge.";
+    }
+    try {
+      return await reloadSession(chatJid);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return `Erro ao recarregar sessão: ${msg}`;
     }
   }
 
