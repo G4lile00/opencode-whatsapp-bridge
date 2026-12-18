@@ -24,6 +24,7 @@ import { BridgeStore } from "./store.js";
 import type { PermissionDecision, PermissionEvent } from "./types.js";
 import { GroupPermissionHandler } from "./permissions.js";
 import { WahaAdapter, WahaClient } from "./waha-client.js";
+import { rejectOrphanPermissions } from "./orphan-permissions.js";
 
 function basicAuthHeader(username: string, password: string): string {
   return `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
@@ -559,6 +560,37 @@ export class OpencodeHttpClient implements OpenCodeClient {
     );
     if (!res.ok) throw new Error(`OpenCode ${res.status} ao responder permissão ${permissionID}`);
   }
+
+  /**
+   * GET /api/session/{sid}/permission — permissões PENDENTES da sessão no
+   * servidor OpenCode (contrato citado no incidente 2026-12-18). Usado no
+   * boot para rejeitar permissões órfãs (fail-closed). Parse defensivo: a
+   * resposta pode vir como lista simples ou aninhada em {data}/{permissions};
+   * entradas sem id conhecido são ignoradas. Erro HTTP/rede PROPAGA — quem
+   * chama (rejectOrphanPermissions) decide degradar com warn.
+   */
+  async listPendingPermissions(sessionID: string): Promise<Array<{ id: string }>> {
+    const res = await this.fetchImpl(
+      `${this.base}/api/session/${encodeURIComponent(sessionID)}/permission`,
+      { headers: this.headers() },
+    );
+    if (!res.ok) throw new Error(`OpenCode ${res.status} ao listar permissões de ${sessionID}`);
+    const json = (await res.json()) as unknown;
+    const list = Array.isArray(json)
+      ? json
+      : ((json as Record<string, unknown>)?.data ?? (json as Record<string, unknown>)?.permissions);
+    if (!Array.isArray(list)) return [];
+    return list
+      .map((item): { id: string } | undefined => {
+        const id =
+          typeof item === "object" && item !== null
+            ? ((item as Record<string, unknown>).id ??
+              (item as Record<string, unknown>).permissionID)
+            : undefined;
+        return typeof id === "string" && id !== "" ? { id } : undefined;
+      })
+      .filter((p): p is { id: string } => p !== undefined);
+  }
 }
 
 /** Wiring MVP. permissionsHandler injetável (B4 chega depois; placeholder loga). */
@@ -593,6 +625,17 @@ export async function main(opts: {
     reconnectMs: 1000,
     ...(config.opencodeDirectory !== undefined ? { directory: config.opencodeDirectory } : {}),
   });
+  // Cleanup de permissões órfãs no boot (incidente 2026-12-18, decisão de
+  // produto do Vicente): sessão reiniciou com permissão pendente no servidor
+  // → request órfão deixava a sessão travada em busy. Default seguro:
+  // rejeita todas as pendências das sessões próprias (store) e segue.
+  // Falha do endpoint degrada com warn — o boot NUNCA quebra aqui.
+  await rejectOrphanPermissions({ opencode, sessions: store.listSessions(), logger });
+  logger.info(
+    { sessoesProprias: store.listSessions().length },
+    "cleanup de permissões órfãs do boot concluído",
+  );
+
   const adapter = new WahaAdapter(client);
   adapter.onSessionStatus((status) => {
     logger.info({ status }, "status da sessão WAHA");

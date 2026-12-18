@@ -132,6 +132,13 @@ Quando o agente pede permissão, chega algo como:
 - **O ruleset do agente no OpenCode é o elo real de segurança.** O bridge é uma camada de conveniência de aprovação — o que define o que pede permissão é a config do agente/servidor. Não trate o bridge como sandbox.
 - Por padrão tudo escuta em `127.0.0.1`. Não exponha o webhook do bridge, a página de QR ou a WAHA para a rede. Veja [SECURITY.md](SECURITY.md).
 
+## Known limitations
+
+- **Automação/agendador:** quando o agente é acionado por automação (scheduler/cron, fora do ciclo prompt→resposta do bridge), o prompt cru é entregue **sem as partes/attachments** — o bridge não consegue repassar attachments nesse caminho (issue aberta).
+- **`/chats` exige store na WAHA:** o endpoint `/chats` da WAHA só funciona com o **store configurado**; a resolução `GROUP_NAME` → JID feita no boot depende dele. Sem store, configure `GROUP_JID` manualmente.
+- **WhatsApp não-oficial:** a WAHA (modo NOWEB) usa o protocolo web do WhatsApp de forma **não-oficial** — há risco real de **ban do número**. Use um número dedicado e rode tudo local (WAHA, bridge e `opencode serve` em `127.0.0.1`).
+- **Mídia em desenvolvimento:** mensagens com mídia (imagens, áudios etc.) ainda não são suportadas — trabalho em andamento na branch `feat/media` (não mergeada).
+
 ## Documentação
 
 - [docs/architecture.md](docs/architecture.md) — contratos técnicos (env, tipos, HTTP da WAHA e do OpenCode, regras de grupo).
@@ -140,4 +147,4 @@ Quando o agente pede permissão, chega algo como:
 
 ## Licença
 
-[MIT](LICENSE) — © 2026 opencode-whatsapp-bridge contributors
+[MIT](LICENSE) — © 2026 Vicente
