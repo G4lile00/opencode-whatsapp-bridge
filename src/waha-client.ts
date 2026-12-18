@@ -22,6 +22,14 @@ import type { InboundMessage } from "./types.js";
 export const WEBHOOK_PATH = "/webhooks/waha";
 export const MAX_TEXT_CHUNK = 4000;
 
+/** Erro tipado: mídia excede MEDIA_MAX_MB (contrato feat/media, A2). */
+export class MediaTooLargeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MediaTooLargeError";
+  }
+}
+
 export class WahaError extends Error {
   constructor(message: string, readonly status?: number) {
     super(message);
@@ -72,6 +80,67 @@ export function chunkText(text: string, max: number = MAX_TEXT_CHUNK): string[] 
   return chunks;
 }
 
+/** Campos de mídia do payload WAHA (NOWEB): hasMedia + mimetype/filename/size. */
+type WahaMediaFields = {
+  hasMedia?: unknown;
+  mimetype?: unknown;
+  filename?: unknown;
+  size?: unknown;
+  /** NOWEB: payload.media = { url: ".../api/files?file=..." } (FileController). */
+  media?: { url?: unknown } | null;
+  url?: unknown;
+};
+
+/** Rótulo default por família de mimetype (sem caption no WhatsApp). */
+export function defaultMediaLabel(mimetype: string): string {
+  const family = mimetype.split("/")[0] ?? "";
+  const labels: Record<string, string> = {
+    image: "[imagem]",
+    audio: "[áudio]",
+    video: "[vídeo]",
+    application: "[arquivo]",
+  };
+  return labels[family] ?? "[mídia]";
+}
+
+/**
+ * Normaliza mídia do payload WAHA para o campo opcional `media` de
+ * InboundMessage. Sem hasMedia verdadeiro ou sem mimetype → undefined
+ * (mensagem só texto, compatível com chamadas existentes).
+ */
+export function normalizeMedia(
+  payload: Record<string, unknown>,
+): InboundMessage["media"] | undefined {
+  const fields = payload as WahaMediaFields;
+  // NOWEB também marca hasMedia dentro de _data em algumas versões.
+  const data = (typeof payload._data === "object" && payload._data !== null ? payload._data : {}) as WahaMediaFields;
+  const has = fields.hasMedia === true || data.hasMedia === true;
+  const mimetype = typeof fields.mimetype === "string" ? fields.mimetype : typeof data.mimetype === "string" ? data.mimetype : "";
+  if (!has || mimetype === "") return undefined;
+  const filename =
+    typeof fields.filename === "string" && fields.filename !== ""
+      ? fields.filename
+      : typeof data.filename === "string" && data.filename !== ""
+        ? data.filename
+        : undefined;
+  const sizeRaw = typeof fields.size === "number" ? fields.size : typeof data.size === "number" ? data.size : undefined;
+  const size = sizeRaw !== undefined && Number.isFinite(sizeRaw) && sizeRaw >= 0 ? sizeRaw : undefined;
+  const urlRaw =
+    (typeof fields.media === "object" && fields.media !== null && typeof fields.media.url === "string" && fields.media.url !== ""
+      ? fields.media.url
+      : undefined) ??
+    (typeof fields.url === "string" && fields.url !== "" ? fields.url : undefined) ??
+    (typeof data.media === "object" && data.media !== null && typeof data.media.url === "string" && data.media.url !== ""
+      ? data.media.url
+      : undefined);
+  return {
+    mimetype,
+    ...(filename !== undefined ? { filename } : {}),
+    ...(size !== undefined ? { size } : {}),
+    ...(urlRaw !== undefined ? { url: urlRaw } : {}),
+  };
+}
+
 /**
  * Normaliza o payload de mensagem do WAHA (NOWEB/spike A2) para InboundMessage.
  * Aceita envelope {event, payload} ou o WAMessage cru. NÃO filtra fromMe nem
@@ -97,13 +166,18 @@ export function normalizeMessage(raw: unknown): InboundMessage | null {
   const timestampRaw = typeof payload.timestamp === "number" ? payload.timestamp : Date.now();
   // Baileys/WAHA costuma mandar segundos; timestamp ms tem 13 dígitos.
   const timestamp = timestampRaw < 1e12 ? timestampRaw * 1000 : timestampRaw;
+  const rawText = typeof payload.body === "string" ? payload.body : "";
+  const media = normalizeMedia(payload);
+  // Caption vira o texto; sem caption → rótulo default com mimetype.
+  const text = rawText !== "" ? rawText : media ? `${defaultMediaLabel(media.mimetype)} (${media.mimetype})` : "";
   return {
     id: typeof payload.id === "string" ? payload.id : "",
     chatJid: payload.from,
     senderJid,
     fromMe,
-    text: typeof payload.body === "string" ? payload.body : "",
+    text,
     timestamp,
+    ...(media !== undefined ? { media } : {}),
   };
 }
 
@@ -241,6 +315,64 @@ export class WahaClient {
    * `data.id`; sem id no payload → `id` ausente e o classificador cai no
    * fallback chatJid==self-chat (sem cache de eco).
    */
+  /**
+   * downloadMedia (A2): baixa mídia do WAHA. URL completa (`media.url` do
+   * payload, ex.: ".../api/files?file=...") OU caminho do file (o cliente
+   * monta GET /api/files?file=<path> — fonte WAHA 2026.11.1, FileController).
+   * Valida tamanho contra maxBytes (header content-length ANTES e bytes DEPOIS
+   * — defesa contra servidores sem/mentindo content-length). Timeout
+   * dedicado (default 30s) via AbortSignal. Retorna Buffer.
+   */
+  /**
+   * resolveMediaUrl: URL relativa → resolvida contra baseUrl; absoluta →
+   * aceita SOMENTE se o origin bate com o da WAHA (defesa contra payload
+   * manipulado roubar o X-Api-Key). Divergente → WahaError com o motivo.
+   */
+  private resolveMediaUrl(raw: string): string {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw, this.baseUrl);
+    } catch {
+      throw new WahaError(`URL de mídia inválida no payload: ${raw.slice(0, 120)}`);
+    }
+    const baseOrigin = new URL(this.baseUrl).origin;
+    if (parsed.origin !== baseOrigin) {
+      throw new WahaError(
+        `URL de mídia com origin estranho (${parsed.origin} ≠ ${baseOrigin}) — recusada para não vazar a API key`,
+      );
+    }
+    return parsed.toString();
+  }
+
+  async downloadMedia(
+    ref: { url?: string; file?: string },
+    opts: { maxBytes: number; timeoutMs?: number },
+  ): Promise<Buffer> {
+    const raw = ref.url ?? (ref.file ? `${this.baseUrl}/api/files?file=${encodeURIComponent(ref.file)}` : "");
+    if (raw === "") throw new WahaError("downloadMedia: sem url nem file de mídia no payload");
+    // Segurança (revisão five-axis): `media.url` vem do PAYLOAD do webhook —
+    // nunca enviar X-Api-Key contra origin diferente da própria WAHA
+    // (repo público = vazamento de credencial se o payload for manipulado).
+    // URL relativa é resolvida contra baseUrl; URL absoluta de outro origin
+    // → WahaError claro (caller traduz em fallback "não consegui baixar").
+    const url = this.resolveMediaUrl(raw);
+    const timeoutMs = opts.timeoutMs ?? 30_000;
+    const res = await this.fetchImpl(url, {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new WahaError(`WAHA ${res.status} ao baixar mídia`, res.status);
+    const declared = Number.parseInt(res.headers.get("content-length") ?? "", 10);
+    if (Number.isFinite(declared) && declared > opts.maxBytes) {
+      throw new MediaTooLargeError(`mídia de ${declared} bytes excede o limite de ${opts.maxBytes}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > opts.maxBytes) {
+      throw new MediaTooLargeError(`mídia baixada (${buf.byteLength} bytes) excede o limite de ${opts.maxBytes}`);
+    }
+    return buf;
+  }
+
   async sendText(chatJid: string, text: string): Promise<{ id?: string }> {
     const json = (await this.requestJson("/api/sendText", {
       method: "POST",

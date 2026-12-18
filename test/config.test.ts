@@ -102,3 +102,23 @@ describe("loadConfig", () => {
     }
   });
 });
+
+// ---- Envs de mídia (feat/media) ----
+
+describe("loadConfig — mídia", () => {
+  it("defaults: MEDIA_MAX_MB=20, tmp ao lado do DB_PATH, PROMPT_MEDIA_TIMEOUT_MS=240000, frames=3", () => {
+    const cfg = loadConfig({ ...VALID_ENV });
+    expect(cfg.mediaMaxMb).toBe(20);
+    expect(cfg.mediaTmpDir.endsWith("/tmp") || cfg.mediaTmpDir.endsWith("\\tmp")).toBe(true);
+    expect(cfg.promptMediaTimeoutMs).toBe(240_000);
+    expect(cfg.mediaVideoFrames).toBe(3);
+  });
+  it("aceita overrides e rejeita valores inválidos", () => {
+    const cfg = loadConfig({ ...VALID_ENV, MEDIA_MAX_MB: "5", MEDIA_TMP_DIR: "/home/usuario/tmp-midia", MEDIA_VIDEO_FRAMES: "7" });
+    expect(cfg.mediaMaxMb).toBe(5);
+    expect(cfg.mediaTmpDir).toBe("/home/usuario/tmp-midia");
+    expect(cfg.mediaVideoFrames).toBe(7);
+    expect(() => loadConfig({ ...VALID_ENV, MEDIA_MAX_MB: "zero" })).toThrow(/MEDIA_MAX_MB/);
+    expect(() => loadConfig({ ...VALID_ENV, PROMPT_MEDIA_TIMEOUT_MS: "-1" })).toThrow(/PROMPT_MEDIA_TIMEOUT_MS/);
+  });
+});

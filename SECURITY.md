@@ -32,6 +32,21 @@ Apenas **donos** (store, `OWNER_JIDS` inicial + `/add-owner`). Mensagens de não
 4. **Timeout = reject (fail-closed).** WhatsApp offline, grupo sem resposta, bridge reiniciando — tudo rejeita. Não "conserte" isso elevando o timeout a valores que esvaziem a proteção.
 5. **Bind `127.0.0.1` por padrão em todos os serviços do bridge.** Se precisar trocar, entenda que está expondo controle de execução no seu host.
 
+## Arquivos temporários de mídia
+
+- Mídia baixada do WAHA vive em `MEDIA_TMP_DIR` (default: `tmp/` ao lado do
+  `DB_PATH`), com permissões padrão do usuário do serviço (o diretório é
+  criado com `mkdir -p`; garanta que o diretório pai não seja world-writable).
+- Nomes são gerados pelo bridge (`media-<uuid4>.<ext>`); a limpeza só apaga
+  arquivos com esse padrão DENTRO do diretório configurado (guard anti
+  path traversal — caminhos como `../` ou fora de `MEDIA_TMP_DIR` são
+  ignorados).
+- Arquivos são apagados ao fim de cada ciclo prompt→resposta (resposta,
+  timeout ou erro). Conteúdo de mídia NUNCA vai para logs; só caminho e
+  mimetype.
+- A mídia é conteúdo de prompt: segue dono/chat-only/PERMISSION_MODE como
+  qualquer texto; não existe caminho de mídia que conceda permissão.
+
 ## Como reportar uma vulnerabilidade
 
 **Não abra issue pública.**

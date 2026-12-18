@@ -10,6 +10,9 @@ import { loadConfig } from "../src/config.js";
 import { BridgeStore } from "../src/store.js";
 import { AdminCommands } from "../src/commands.js";
 import { SentIds } from "../src/sent-ids.js";
+import { MediaTooLargeError } from "../src/waha-client.js";
+import { MediaUnsupportedError } from "../src/media.js";
+import type { MediaBridgeService } from "../src/bridge.js";
 import type { InboundMessage } from "../src/types.js";
 import type { Logger } from "pino";
 
@@ -66,15 +69,15 @@ function makeFakeAdapter() {
 
 function makeFakeOpencode(overrides: Partial<OpenCodeClient> = {}) {
   const created: Array<{ permissionAction: string }> = [];
-  const prompts: Array<{ sessionID: string; text: string }> = [];
+  const prompts: Array<{ sessionID: string; text: string; opts?: { timeoutMs?: number } }> = [];
   const pending: Array<(v: Array<{ type: string; text?: string }>) => void> = [];
   const opencode: OpenCodeClient = {
     async createSession(opts) {
       created.push({ permissionAction: opts.permissionAction });
       return { sessionID: `sess-${created.length}` };
     },
-    prompt(sessionID, parts) {
-      prompts.push({ sessionID, text: parts.map((p) => p.text).join("") });
+    prompt(sessionID, parts, opts) {
+      prompts.push({ sessionID, text: parts.map((p) => p.text).join(""), opts });
       return new Promise((resolve) => pending.push(resolve));
     },
     ...overrides,
@@ -856,5 +859,180 @@ describe("integração do wiring (AdminCommands real + SentIds)", () => {
 
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
     expect(oc.prompts[0]?.text).toBe("comando real do dono");
+  });
+});
+
+// ---- Mídia no bridge (feat/media, A4/A5) ----
+
+function mediaMsg(overrides: Partial<InboundMessage> = {}): InboundMessage {
+  return msg({
+    id: "m-media",
+    text: "olha a imagem",
+    media: { mimetype: "image/png", url: "http://127.0.0.1:3000/api/files?file=x" },
+    ...overrides,
+  });
+}
+
+function makeMediaService(overrides: Partial<MediaBridgeService> = {}): MediaBridgeService & {
+  saveForPrompt: ReturnType<typeof vi.fn>;
+  cleanup: ReturnType<typeof vi.fn>;
+} {
+  return {
+    saveForPrompt: vi.fn(async (m: InboundMessage) => ({
+      mimetype: m.media?.mimetype ?? "image/png",
+      path: "/tmp/media-fake/media-123e4567-e89b-42d3-a456-426614174000.png",
+    })),
+    cleanup: vi.fn(),
+    ...overrides,
+  };
+}
+
+/** Flush da microtask queue (prepareMedia → enqueue). */
+async function flush(times = 5): Promise<void> {
+  for (let i = 0; i < times; i++) await new Promise((r) => setImmediate(r));
+}
+
+describe("startBridge — mídia (A4/A5)", () => {
+  let tmpDir: string;
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "bridge-media-test-"));
+  });
+
+  function makeStore(): BridgeStore {
+    return new BridgeStore(join(tmpDir, "bridge.sqlite3"));
+  }
+
+  it("dono envia imagem: prompt carrega addendum com caminho + timeout de mídia; cleanup após ciclo", async () => {
+    const cfg = makeConfig({ PERMISSION_MODE: "ask" });
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const media = makeMediaService();
+    startBridge({ config: cfg, store: makeStore(), adapter, opencode: oc.opencode, media, sentIds: new SentIds() });
+    feed(mediaMsg());
+    await flush();
+    expect(oc.prompts).toHaveLength(1);
+    expect(oc.prompts[0]!.text).toContain("olha a imagem");
+    expect(oc.prompts[0]!.text).toContain("media-123e4567");
+    expect(oc.prompts[0]!.text).toContain("image/png");
+    expect(oc.prompts[0]!.opts?.timeoutMs).toBe(cfg.promptMediaTimeoutMs);
+    oc.resolvePrompt("vi a imagem");
+    await flush();
+    expect(sent.some((m) => m.text === "vi a imagem")).toBe(true);
+    // A6: cleanup com arquivo + (sem frames) após o ciclo.
+    expect(media.cleanup).toHaveBeenCalledWith(["/tmp/media-fake/media-123e4567-e89b-42d3-a456-426614174000.png"]);
+  });
+
+  it("texto puro (sem mídia) continua SEM timeout especial e SEM tocar mídia", async () => {
+    const cfg = makeConfig();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const media = makeMediaService();
+    startBridge({ config: cfg, store: makeStore(), adapter, opencode: oc.opencode, media, sentIds: new SentIds() });
+    feed(msg({ text: "só texto" }));
+    await flush();
+    expect(oc.prompts[0]!.opts).toBeUndefined();
+    expect(media.saveForPrompt).not.toHaveBeenCalled();
+    oc.resolvePrompt("ok");
+    await flush();
+    expect(media.cleanup).not.toHaveBeenCalled();
+  });
+
+  it("mídia excedente ao limite → mensagem de limite e SEM prompt", async () => {
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const media = makeMediaService({
+      saveForPrompt: vi.fn(async () => {
+        throw new MediaTooLargeError("grande demais");
+      }),
+    });
+    startBridge({ config: makeConfig(), store: makeStore(), adapter, opencode: oc.opencode, media, sentIds: new SentIds() });
+    feed(mediaMsg());
+    await flush();
+    expect(oc.prompts).toHaveLength(0);
+    expect(sent.some((m) => m.text.includes("limite"))).toBe(true);
+    expect(media.cleanup).not.toHaveBeenCalled();
+  });
+
+  it("tipo não suportado → mensagem explicando tipos e SEM prompt", async () => {
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const media = makeMediaService({
+      saveForPrompt: vi.fn(async () => {
+        throw new MediaUnsupportedError("application/zip");
+      }),
+    });
+    startBridge({ config: makeConfig(), store: makeStore(), adapter, opencode: oc.opencode, media, sentIds: new SentIds() });
+    feed(mediaMsg({ media: { mimetype: "application/zip" } }));
+    await flush();
+    expect(oc.prompts).toHaveLength(0);
+    expect(sent.some((m) => m.text.includes("imagem, áudio, vídeo e PDF"))).toBe(true);
+  });
+
+  it("falha de download → mensagem clara e SEM prompt", async () => {
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const media = makeMediaService({
+      saveForPrompt: vi.fn(async () => {
+        throw new Error("WAHA 500");
+      }),
+    });
+    startBridge({ config: makeConfig(), store: makeStore(), adapter, opencode: oc.opencode, media, sentIds: new SentIds() });
+    feed(mediaMsg());
+    await flush();
+    expect(oc.prompts).toHaveLength(0);
+    expect(sent.some((m) => /consegui baixar/i.test(m.text))).toBe(true);
+  });
+
+  it("sem serviço de mídia injetado → mensagem 'não habilitado' e SEM prompt (nunca silêncio)", async () => {
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    startBridge({ config: makeConfig(), store: makeStore(), adapter, opencode: oc.opencode, sentIds: new SentIds() });
+    feed(mediaMsg());
+    await flush();
+    expect(oc.prompts).toHaveLength(0);
+    expect(sent.some((m) => m.text.includes("não está habilitado"))).toBe(true);
+  });
+
+  it("PERMISSION_MODE=deny-all: mídia segue o MESMO caminho do texto — sessão com action deny (nada de atalho)", async () => {
+    const cfg = makeConfig({ PERMISSION_MODE: "deny-all" });
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const media = makeMediaService();
+    startBridge({ config: cfg, store: makeStore(), adapter, opencode: oc.opencode, media, sentIds: new SentIds() });
+    feed(mediaMsg());
+    await flush();
+    expect(oc.created[0]!.permissionAction).toBe("deny");
+    // O prompt acontece no modo deny-all (igual a texto), com as mesmas
+    // regras — a mídia não altera a action nem cria canal próprio.
+    expect(oc.prompts[0]!.text).toContain("media-123e4567");
+    oc.resolvePrompt("ok");
+    await flush();
+  });
+
+  it("não-dono fora do grupo/registrado com mídia → descartada (sem prompt)", async () => {
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const media = makeMediaService();
+    startBridge({ config: makeConfig(), store: makeStore(), adapter, opencode: oc.opencode, media, sentIds: new SentIds() });
+    feed(mediaMsg({ senderJid: "777@s.whatsapp.net", chatJid: "outro@g.us" }));
+    await flush();
+    expect(oc.prompts).toHaveLength(0);
+    expect(media.saveForPrompt).not.toHaveBeenCalled();
+  });
+
+  it("chat-only com mídia: addendum chega no prompt pelo MESMO caminho de chat-only", async () => {
+    const cfg = makeConfig({ BOT_JID: "558888888888@s.whatsapp.net" });
+    const store = makeStore();
+    store.upsertChat("557777777777@s.whatsapp.net", "chat", "Visitante");
+    const fa = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const media = makeMediaService();
+    startBridge({ config: cfg, store, adapter: fa.adapter, opencode: oc.opencode, media, sentIds: new SentIds() });
+    fa.feed(mediaMsg({ chatJid: "557777777777@s.whatsapp.net", senderJid: "557777777777@s.whatsapp.net" }));
+    await flush();
+    expect(oc.prompts).toHaveLength(1);
+    expect(oc.prompts[0]!.text).toContain("media-123e4567");
+    oc.resolvePrompt("ok");
+    await flush();
   });
 });

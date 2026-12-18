@@ -92,6 +92,45 @@ export type PermissionEvent = { permissionID: string; sessionID: string; action:
 - **Chats**: `GET /api/{session}/chats?limit=100` (não existe `GET /api/chats` sem session). Usado por `resolveGroupJid` e `listChats()` (mantém grupos `@g.us` e chats com nome).
 - **Health**: `GET /api/sessions/{session}` → `status` ∈ `WORKING | SCAN_QR_CODE | FAILED | ...`.
 
+## Fluxo de mídia (feat/media)
+
+```
+webhook WAHA (message/message.any)
+  → normalizeMessage (src/waha-client.ts): hasMedia/mimetype/filename/size
+    + media.url (payload.media.url) → InboundMessage.media? (opcional)
+    caption vira `text`; sem caption → rótulo "[imagem] (<mimetype>)"
+  → bridge (src/bridge.ts): regras de SEMPRE primeiro (dono/chat-only,
+    dedupe, anti-eco, rate limit) — mídia NUNCA pula permissão
+  → prepareMedia: MediaService.saveForPrompt (src/media.ts)
+      checa tipo suportado (image/*, audio/*, video/*, application/pdf)
+      → WahaClient.downloadMedia (GET /api/files?file=…, X-Api-Key,
+        MEDIA_MAX_MB com checagem em content-length E bytes, timeout
+        dedicado 30s) → grava MEDIA_TMP_DIR/media-<uuid>.<ext>
+      vídeo: extractVideoKeyframes (ffmpeg, `-skip_frame nokey`,
+        `-fps_mode vfr` — o 8.x removeu `-vsync`) → media-<uuid>-frame-N.jpg
+  → prompt: POST /api/session/{id}/prompt {text} — texto original +
+    addendum textual (mediaPromptAddendum) com caminho(s) e mimetype;
+    timeout PROMPT_MEDIA_TIMEOUT_MS (prompt recebe opts.timeoutMs)
+  → resposta via SSE (session.text.ended + session.execution.succeeded)
+  → finally: MediaService.cleanup (só apaga media-<uuid>… DENTRO de tmpDir)
+
+Fallbacks (nunca silenciosos): tipo não suportado / limite excedido /
+falha de download / ffmpeg ausente / serviço de mídia não injetado →
+mensagem explícita no chat de origem e SEM prompt.
+```
+
+**Decisão do anexo (A3, por evidência):** o opencode 2.4.4 aceita apenas
+`{text}` no POST /prompt (spike A1 do MVP + lição DevMemory
+`opencode-sse-prompt-contract`); não há contrato verificável de parte
+`file`/dataURL via HTTP cru — e o SDK está dessincronizado. Anexo escolhido:
+**arquivo em MEDIA_TMP_DIR + instrução no prompt** (o agente lê do disco).
+Se uma versão futura do servidor expor contrato de partes de imagem, o ponto
+de troca é `mediaPromptAddendum` + `prepareMedia` (bridge).
+
+**Envs novas:** `MEDIA_MAX_MB` (20), `MEDIA_TMP_DIR`
+(default `<dir do DB_PATH>/tmp`), `PROMPT_MEDIA_TIMEOUT_MS` (240000),
+`MEDIA_VIDEO_FRAMES` (3).
+
 ## Regras de grupo
 
 - Multi-chat: processa o grupo alvo + chats registrados no store + self-chat do dono. Sem `BOT_JID`, chats registrados são descartados (modo monousuário legado).

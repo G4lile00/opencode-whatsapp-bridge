@@ -18,6 +18,7 @@ import pino from "pino";
 
 import { AdminCommands } from "./commands.js";
 import { startBridge, type OpenCodeClient, type PermissionAction, type PermissionHandler, type PromptPart } from "./bridge.js";
+import { MediaService } from "./media.js";
 import { loadConfig } from "./config.js";
 import { SentIds } from "./sent-ids.js";
 import { BridgeStore } from "./store.js";
@@ -217,7 +218,11 @@ export class OpencodeHttpClient implements OpenCodeClient {
     return { sessionID };
   }
 
-  async prompt(sessionID: string, parts: Array<{ type: "text"; text: string }>): Promise<PromptPart[]> {
+  async prompt(
+    sessionID: string,
+    parts: Array<{ type: "text"; text: string }>,
+    opts?: { timeoutMs?: number },
+  ): Promise<PromptPart[]> {
     // POST /api/session/{id}/prompt — server 2.4.4 espera {text}, não {parts}
     // (spike A1). Texto do bridge chega como parts [{type:"text"}]; junta.
     const text = parts
@@ -293,8 +298,11 @@ export class OpencodeHttpClient implements OpenCodeClient {
         finish(result);
       };
       this.listeners.add(listener);
-      if (this.promptTimeoutMs > 0) {
-        timer = setTimeout(() => finish(textPartsFrom(endedByKey)), this.promptTimeoutMs);
+      // Timeout por chamada (mídia usa PROMPT_MEDIA_TIMEOUT_MS, maior —
+      // ciclo feat/media): fallback é o promptTimeoutMs do construtor.
+      const timeoutMs = opts?.timeoutMs ?? this.promptTimeoutMs;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => finish(textPartsFrom(endedByKey)), timeoutMs);
       }
       void (async () => {
         try {
@@ -703,7 +711,15 @@ export async function main(opts: {
       });
   });
 
-  const bridge = startBridge({ config, store, adapter, opencode, permissions, commands, sentIds, logger });
+  // Mídia (feat/media): WahaClient + MEDIA_TMP_DIR; timeout de download
+  // dedicado. Falhas viram mensagens claras no chat (nunca silêncio).
+  const media = new MediaService({
+    client,
+    tmpDir: config.mediaTmpDir,
+    maxBytes: config.mediaMaxMb * 1024 * 1024,
+    videoFrames: config.mediaVideoFrames,
+  });
+  const bridge = startBridge({ config, store, adapter, opencode, permissions, commands, sentIds, media, logger });
   logger.info("bridge iniciado");
   return {
     stop: async () => {

@@ -44,6 +44,14 @@ export type Config = {
   logLevel: string;
   /** Nome do bot exibido nas mensagens (env BOT_NAME; default "OpenCode"). */
   botName: string;
+  /** Limite de tamanho de mídia em MB (env MEDIA_MAX_MB; default 20). */
+  mediaMaxMb: number;
+  /** Diretório de tmp de mídia (env MEDIA_TMP_DIR; default <dir do DB_PATH>/tmp). */
+  mediaTmpDir: string;
+  /** Timeout do prompt quando há mídia em ms (env PROMPT_MEDIA_TIMEOUT_MS; default 240000). */
+  promptMediaTimeoutMs: number;
+  /** Keyframes por vídeo (env MEDIA_VIDEO_FRAMES; default 3). */
+  mediaVideoFrames: number;
 };
 
 export class ConfigError extends Error {
@@ -187,6 +195,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     rateLimitPerMin: intEnv(env, "RATE_LIMIT_PER_MIN", 10),
     logLevel: env.LOG_LEVEL?.trim() || "info",
     botName: env.BOT_NAME?.trim() || "OpenCode",
+    mediaMaxMb: intEnv(env, "MEDIA_MAX_MB", 20),
+    mediaTmpDir: expandHome(
+      env.MEDIA_TMP_DIR?.trim() ||
+        path.join(path.dirname(env.DB_PATH?.trim() || "~/.local/share/wa-bridge/bridge.sqlite3"), "tmp"),
+    ),
+    promptMediaTimeoutMs: intEnv(env, "PROMPT_MEDIA_TIMEOUT_MS", 240_000),
+    mediaVideoFrames: intEnv(env, "MEDIA_VIDEO_FRAMES", 3),
   };
   if (opencodeDirectory) config.opencodeDirectory = opencodeDirectory;
   if (opencodeUsername) config.opencodeUsername = opencodeUsername;

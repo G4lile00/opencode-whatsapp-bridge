@@ -7,9 +7,11 @@ import {
   chunkText,
   classifyWebhookBody,
   MAX_TEXT_CHUNK,
+  MediaTooLargeError,
   normalizeMessage,
   WahaAdapter,
   WahaClient,
+  WahaError,
   WEBHOOK_PATH,
 } from "../src/waha-client.js";
 import type { InboundMessage } from "../src/types.js";
@@ -376,4 +378,141 @@ describe("WahaAdapter (ChannelAdapter)", () => {
     await adapter.stop();
     expect(client.webhookBoundPort).toBe(0);
   });
+});
+
+// ---- Mídia (ciclo feat/media, A1): normalização hasMedia/mimetype ----
+
+describe("normalizeMessage — mídia (A1)", () => {
+  const base = { id: "M1", from: "1203630@g.us", participant: "559999999999@s.whatsapp.net", fromMe: false, timestamp: 1797564318 };
+
+  it("com mídia e caption: caption vira text e media é preenchida", () => {
+    const msg = normalizeMessage({
+      payload: { ...base, body: "olha isso", hasMedia: true, mimetype: "image/png", filename: "foto.png", size: 1234 },
+    });
+    expect(msg?.text).toBe("olha isso");
+    expect(msg?.media).toEqual({ mimetype: "image/png", filename: "foto.png", size: 1234 });
+  });
+
+  it("com mídia sem caption: rótulo default com mimetype", () => {
+    const msg = normalizeMessage({ payload: { ...base, hasMedia: true, mimetype: "image/jpeg" } });
+    expect(msg?.text).toBe("[imagem] (image/jpeg)");
+    expect(msg?.media).toEqual({ mimetype: "image/jpeg" });
+  });
+
+  it("tipos variados: áudio/vídeo/pdf têm rótulos próprios", () => {
+    expect(normalizeMessage({ payload: { ...base, hasMedia: true, mimetype: "audio/ogg; codec=opus" } })?.text).toContain("[áudio]");
+    expect(normalizeMessage({ payload: { ...base, hasMedia: true, mimetype: "video/mp4" } })?.text).toContain("[vídeo]");
+    expect(normalizeMessage({ payload: { ...base, hasMedia: true, mimetype: "application/pdf" } })?.text).toContain("[arquivo]");
+  });
+
+  it("hasMedia true mas sem mimetype → sem media (não anexa lixo)", () => {
+    const msg = normalizeMessage({ payload: { ...base, hasMedia: true, body: "oi" } });
+    expect(msg?.media).toBeUndefined();
+    expect(msg?.text).toBe("oi");
+  });
+
+  it("sem hasMedia → sem media (compatível com mensagens antigas)", () => {
+    const msg = normalizeMessage({ payload: { ...base, body: "texto puro" } });
+    expect(msg?.media).toBeUndefined();
+  });
+
+  it("size negativo/não numérico é descartado; _data é consultado como fallback", () => {
+    const bad = normalizeMessage({ payload: { ...base, hasMedia: true, mimetype: "image/png", size: -5 } });
+    expect(bad?.media).toEqual({ mimetype: "image/png" });
+    const viaData = normalizeMessage({
+      payload: { ...base, _data: { hasMedia: true, mimetype: "video/mp4", size: 42 } },
+    });
+    expect(viaData?.media).toEqual({ mimetype: "video/mp4", size: 42 });
+  });
+});
+
+// ---- downloadMedia (A2): contrato GET /api/files mockado ----
+
+describe("WahaClient.downloadMedia (A2)", () => {
+  function makeClient(routes: Array<(url: string) => Response | undefined>) {
+    const cfg = makeConfig();
+    const { impl, calls } = fetchMock(routes.map((r) => (url: string) => r(url)));
+    return { client: new WahaClient(cfg, { fetchImpl: impl }), calls };
+  }
+
+  it("baixa por URL absoluta com X-Api-Key", async () => {
+    const bytes = Buffer.from("png-bytes");
+    const { client, calls } = makeClient([
+      (url) => (url.includes("/api/files?file=") ? new Response(bytes) : undefined),
+    ]);
+    const buf = await client.downloadMedia(
+      { url: "http://127.0.0.1:3000/api/files?file=abc%2Fimg.png" },
+      { maxBytes: 1024 },
+    );
+    expect(buf.toString()).toBe("png-bytes");
+    expect(calls[0]?.url).toContain("/api/files?file=");
+    expect((calls[0]?.init?.headers as Record<string, string>)["X-Api-Key"]).toBe("key");
+  });
+
+  it("monta GET /api/files?file= a partir do caminho relativo", async () => {
+    const { client, calls } = makeClient([(url) => (url.endsWith("/api/files?file=x.png") ? new Response(Buffer.from("z")) : undefined)]);
+    await client.downloadMedia({ file: "x.png" }, { maxBytes: 100 });
+    expect(calls[0]?.url.endsWith("/api/files?file=x.png")).toBe(true);
+  });
+
+  it("content-length acima do limite → MediaTooLargeError sem baixar corpo", async () => {
+    const { client } = makeClient([
+      () => new Response(Buffer.from("xxxxx"), { status: 200, headers: { "content-length": "99999" } }),
+    ]);
+    await expect(client.downloadMedia({ file: "big.png" }, { maxBytes: 10 })).rejects.toBeInstanceOf(MediaTooLargeError);
+  });
+
+  it("corpo maior que o limite (sem content-length confiável) → MediaTooLargeError", async () => {
+    const { client } = makeClient([() => new Response(Buffer.alloc(50, 1))]);
+    await expect(client.downloadMedia({ file: "big.png" }, { maxBytes: 10 })).rejects.toBeInstanceOf(MediaTooLargeError);
+  });
+
+  it("erro HTTP vira WahaError; sem url/file vira erro claro", async () => {
+    const { client } = makeClient([() => new Response("nope", { status: 404 })]);
+    await expect(client.downloadMedia({ file: "x" }, { maxBytes: 10 })).rejects.toBeInstanceOf(WahaError);
+    await expect(client.downloadMedia({}, { maxBytes: 10 })).rejects.toThrow(/sem url nem file/);
+  });
+
+  it("URL absoluta de origin estranho é RECUSADA sem receber a API key (revisão five-axis)", async () => {
+    const cfg = makeConfig({ WAHA_URL: "http://127.0.0.1:3000" });
+    const calls: Array<{ url: string; headers?: Record<string, string> }> = [];
+    const impl = vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
+      calls.push({ url, headers: init?.headers as Record<string, string> | undefined });
+      return new Response(Buffer.from("leaked"), { status: 200 });
+    }) as unknown as typeof fetch;
+    const client = new WahaClient(cfg, { fetchImpl: impl });
+    await expect(
+      client.downloadMedia(
+        { url: "https://evil.example.com/api/files?file=steal" },
+        { maxBytes: 1024 },
+      ),
+    ).rejects.toThrow(/origin estranho/);
+    // Nenhum request saiu com o X-Api-Key contra o origin estranho.
+    expect(calls).toHaveLength(0);
+  });
+
+  it("URL relativa é resolvida contra o baseUrl da WAHA (origin igual, aceita)", async () => {
+    const cfg = makeConfig({ WAHA_URL: "http://127.0.0.1:3000" });
+    const calls: Array<{ url: string }> = [];
+    const impl = vi.fn(async (url: string): Promise<Response> => {
+      calls.push({ url });
+      return new Response(Buffer.from("ok"));
+    }) as unknown as typeof fetch;
+    const client = new WahaClient(cfg, { fetchImpl: impl });
+    const buf = await client.downloadMedia({ url: "/api/files?file=x.png" }, { maxBytes: 1024 });
+    expect(buf.toString()).toBe("ok");
+    expect(calls[0]?.url).toBe("http://127.0.0.1:3000/api/files?file=x.png");
+  });
+
+  it("timeout estourado → erro (não fica pendurado)", async () => {
+    const cfg = makeConfig();
+    // Mock honra AbortSignal como o fetch real (AbortSignal.timeout aborta).
+    const slow = vi.fn((_url: string, init?: RequestInit): Promise<Response> => {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+      });
+    }) as unknown as typeof fetch;
+    const client = new WahaClient(cfg, { fetchImpl: slow });
+    await expect(client.downloadMedia({ file: "x" }, { maxBytes: 10, timeoutMs: 20 })).rejects.toThrow();
+  }, 5000);
 });
