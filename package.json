@@ -1,0 +1,37 @@
+{
+  "name": "opencode-whatsapp-bridge",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "lint": "eslint ."
+  },
+  "dependencies": {
+    "@opencode-ai/sdk": "^1.19.0",
+    "better-sqlite3": "^12.4.1",
+    "commander": "^14.0.2",
+    "pino": "^10.1.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^24.10.1",
+    "eslint": "^9.39.1",
+    "typescript-eslint": "^8.48.1",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.15"
+  },
+  "description": "Bridge WhatsApp (WAHA) <-> OpenCode: um grupo do WhatsApp conversando com o OpenCode, com permissões SIM/NÃO.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/G4lile00/opencode-whatsapp-bridge.git"
+  }
+}

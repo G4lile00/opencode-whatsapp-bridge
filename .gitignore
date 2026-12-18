@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+*.sqlite3
+*.sqlite3-*
+docs/plans/

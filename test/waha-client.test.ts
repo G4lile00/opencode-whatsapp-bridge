@@ -1,0 +1,379 @@
+// Testes do cliente WAHA (B2): normalização de payload, resolveGroupJid,
+// chunking, QR nos 3 formatos, token do webhook e servidor em porta efêmera.
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { loadConfig } from "../src/config.js";
+import {
+  chunkText,
+  classifyWebhookBody,
+  MAX_TEXT_CHUNK,
+  normalizeMessage,
+  WahaAdapter,
+  WahaClient,
+  WEBHOOK_PATH,
+} from "../src/waha-client.js";
+import type { InboundMessage } from "../src/types.js";
+
+function makeConfig(overrides: Record<string, string> = {}) {
+  return loadConfig({
+    WAHA_API_KEY: "key",
+    WAHA_SESSION: "bridge",
+    OWNER_JIDS: "559999999999@s.whatsapp.net",
+    DB_PATH: "",
+    ...overrides,
+  });
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+const CHATS = [
+  { id: "111@g.us", name: "Família" },
+  { id: "222@g.us", name: "IA" },
+  { id: "333@g.us", name: "Projeto IA Financeiro" },
+];
+
+function fetchMock(routes: Array<(url: string, init?: RequestInit) => Response | undefined> = []) {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const impl = vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
+    calls.push({ url, init });
+    for (const route of routes) {
+      const res = route(url, init);
+      if (res) return res;
+    }
+    return new Response("not found", { status: 404 });
+  }) as unknown as typeof fetch;
+  return { impl, calls };
+}
+
+describe("normalizeMessage (payload WAHA, spike A2)", () => {
+  it("normaliza mensagem de grupo com participant PN", () => {
+    const envelope = {
+      event: "message.any",
+      session: "bridge",
+      payload: {
+        id: "MSG1",
+        from: "1203630@g.us",
+        participant: "559999999999@s.whatsapp.net",
+        fromMe: false,
+        body: "olá",
+        timestamp: 1797564318,
+      },
+    };
+    const msg = normalizeMessage(envelope);
+    expect(msg).toEqual({
+      id: "MSG1",
+      chatJid: "1203630@g.us",
+      senderJid: "559999999999@s.whatsapp.net",
+      fromMe: false,
+      text: "olá",
+      timestamp: 1797564318000, // segundos → ms
+    });
+  });
+
+  it("aceita participant @lid", () => {
+    const msg = normalizeMessage({
+      payload: { from: "1203630@g.us", participant: "987654321@lid", body: "x" },
+    });
+    expect(msg?.senderJid).toBe("987654321@lid");
+  });
+
+  it("fallback de remetente em _data.key.participant", () => {
+    const msg = normalizeMessage({
+      payload: { from: "1203630@g.us", _data: { key: { participant: "5511@lid" } } },
+    });
+    expect(msg?.senderJid).toBe("5511@lid");
+  });
+
+  it("fromMe=true em primeiro nível e fallback em _data.key.fromMe", () => {
+    expect(normalizeMessage({ payload: { from: "1203630@g.us", fromMe: true } })?.fromMe).toBe(true);
+    expect(
+      normalizeMessage({ payload: { from: "1203630@g.us", _data: { key: { fromMe: true } } } })?.fromMe,
+    ).toBe(true);
+    expect(normalizeMessage({ payload: { from: "1203630@g.us" } })?.fromMe).toBe(false);
+  });
+
+  it("retorna null para lixo (sem from, não-objeto, vazio)", () => {
+    expect(normalizeMessage(null)).toBeNull();
+    expect(normalizeMessage("texto")).toBeNull();
+    expect(normalizeMessage({})).toBeNull();
+    expect(normalizeMessage({ payload: { body: "sem from" } })).toBeNull();
+  });
+
+  it("classifyWebhookBody: message.any → message; session.status → status; evento desconhecido → ignored", () => {
+    const message = classifyWebhookBody({
+      event: "message.any",
+      payload: { from: "1203630@g.us", participant: "559999999999@s.whatsapp.net", body: "oi" },
+    });
+    expect(message.kind).toBe("message");
+    const status = classifyWebhookBody({ event: "session.status", payload: { status: "SCAN_QR_CODE" } });
+    expect(status).toEqual({ kind: "session.status", status: "SCAN_QR_CODE" });
+    expect(classifyWebhookBody({ event: "call.received" }).kind).toBe("ignored");
+    expect(classifyWebhookBody("não é json objeto").kind).toBe("ignored");
+  });
+});
+
+describe("resolveGroupJid", () => {
+  it("usa JID direto quando config traz JID válido (não chama a API)", async () => {
+    const { impl, calls } = fetchMock();
+    const client = new WahaClient(makeConfig({ GROUP_JID: "1203630@g.us" }), { fetchImpl: impl });
+    await expect(client.resolveGroupJid()).resolves.toBe("1203630@g.us");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("não usa placeholder nem JID malformado como direto", async () => {
+    const { impl } = fetchMock([(url) => (url.includes("/chats") ? jsonResponse([]) : undefined)]);
+    const placeholder = new WahaClient(makeConfig({ GROUP_JID: "REPLACE_WITH_GROUP_JID@g.us" }), { fetchImpl: impl });
+    await expect(placeholder.resolveGroupJid()).rejects.toThrow(/não encontrado/);
+    const malformed = new WahaClient(makeConfig({ GROUP_JID: "" }), { fetchImpl: impl });
+    await expect(malformed.resolveGroupJid()).rejects.toThrow(/não encontrado/);
+  });
+
+  it("resolve por nome exato", async () => {
+    const { impl, calls } = fetchMock([
+      (url) => (url.includes("/api/bridge/chats") ? jsonResponse(CHATS) : undefined),
+    ]);
+    const client = new WahaClient(makeConfig({ GROUP_JID: "" }), { fetchImpl: impl });
+    await expect(client.resolveGroupJid()).resolves.toBe("222@g.us");
+    expect(calls[0]?.url).toContain("X-Api-Key" === "" ? "" : "/api/bridge/chats");
+    expect(calls[0]?.init?.headers).toMatchObject({ "X-Api-Key": "key" });
+  });
+
+  it("resolve por contém case-insensitive quando não há exato", async () => {
+    const { impl } = fetchMock([
+      (url) =>
+        url.includes("/chats")
+          ? jsonResponse([{ id: "111@g.us", name: "Zulu" }, { id: "333@g.us", name: "Projeto IA Financeiro" }])
+          : undefined,
+    ]);
+    const client = new WahaClient(makeConfig({ GROUP_JID: "" }), { fetchImpl: impl });
+    await expect(client.resolveGroupJid()).resolves.toBe("333@g.us");
+  });
+
+  it("grupo não achado → erro claro com instrução", async () => {
+    const { impl } = fetchMock([(url) => (url.includes("/chats") ? jsonResponse([{ id: "1@g.us", name: "Outro" }]) : undefined)]);
+    const client = new WahaClient(makeConfig({ GROUP_JID: "", WAHA_SESSION: "bridge" }), { fetchImpl: impl });
+    await expect(client.resolveGroupJid()).rejects.toThrow(
+      "Grupo 'IA' não encontrado — crie o grupo no WhatsApp e adicione o número da session bridge antes de iniciar o bridge.",
+    );
+  });
+});
+
+describe("chunkText", () => {
+  it("texto curto sai em um chunk; vazio sai vazio", () => {
+    expect(chunkText("oi")).toEqual(["oi"]);
+    expect(chunkText("")).toEqual([]);
+  });
+
+  it("divide em chunks ≤ 4000", () => {
+    const text = "a".repeat(MAX_TEXT_CHUNK * 2 + 10);
+    const chunks = chunkText(text);
+    expect(chunks.length).toBe(3);
+    for (const c of chunks) expect(c.length).toBeLessThanOrEqual(MAX_TEXT_CHUNK);
+    expect(chunks.join("")).toBe(text);
+  });
+
+  it("prefere quebrar em newline dentro da janela", () => {
+    const text = `${"a".repeat(3990)}\n${"b".repeat(20)}`;
+    const chunks = chunkText(text);
+    expect(chunks[0]).toBe(`${"a".repeat(3990)}\n`);
+    expect(chunks[1]).toBe("b".repeat(20));
+  });
+});
+
+describe("getQr (3 formatos, fetch mockado)", () => {
+  const PNG = new Uint8Array([137, 80, 78, 71]);
+
+  it("retorna PNG binário, JSON base64 e raw value com headers corretos", async () => {
+    const { impl, calls } = fetchMock([
+      (url, init) => {
+        if (!url.includes("/auth/qr")) return undefined;
+        if (init?.headers && (init.headers as Record<string, string>).Accept === "image/png") {
+          return new Response(PNG as unknown as BodyInit, { status: 200, headers: { "content-type": "image/png" } });
+        }
+        if (url.includes("format=raw")) return jsonResponse({ value: "https://wa.me/xxx" });
+        return jsonResponse({ mimetype: "image/png", data: "iVBORw0KGgo=" });
+      },
+    ]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    const qr = await client.getQr();
+    expect(qr.image).toEqual(PNG);
+    expect(qr.json).toEqual({ mimetype: "image/png", data: "iVBORw0KGgo=" });
+    expect(qr.raw).toEqual({ value: "https://wa.me/xxx" });
+    const accepts = calls.map((c) => (c.init?.headers as Record<string, string>).Accept);
+    expect(accepts).toContain("image/png");
+    expect(accepts).toContain("application/json");
+    expect(calls.some((c) => c.url.includes("format=raw"))).toBe(true);
+  });
+
+  it("QR JSON sem data → erro claro", async () => {
+    const { impl } = fetchMock([
+      (url, init) => {
+        if (init?.headers && (init.headers as Record<string, string>).Accept === "image/png") {
+          return new Response(PNG as unknown as BodyInit, { status: 200 });
+        }
+        return jsonResponse({ mimetype: "image/png" });
+      },
+    ]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    await expect(client.getQr()).rejects.toThrow(/sem campo data/);
+  });
+});
+
+describe("sendText e sessionStatus", () => {
+  it("sendText manda session, chatId, text e X-Api-Key", async () => {
+    const { impl, calls } = fetchMock([(url) => (url.includes("/api/sendText") ? jsonResponse({ id: "false_SUCCESS" }) : undefined)]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    await client.sendText("1203630@g.us", "olá");
+    const call = calls[0];
+    expect(call.url).toContain("/api/sendText");
+    expect(call.init?.headers).toMatchObject({ "X-Api-Key": "key" });
+    expect(JSON.parse(call.init?.body as string)).toEqual({
+      session: "bridge",
+      chatId: "1203630@g.us",
+      text: "olá",
+    });
+  });
+
+  it("sendText com erro HTTP lança WahaError com status", async () => {
+    const { impl } = fetchMock([() => new Response("err", { status: 500 })]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    await expect(client.sendText("1203630@g.us", "x")).rejects.toThrow(/WAHA 500/);
+  });
+
+  it("sessionStatus lê status da sessão", async () => {
+    const { impl, calls } = fetchMock([(url) => (url.includes("/api/sessions/bridge") ? jsonResponse({ status: "SCAN_QR_CODE" }) : undefined)]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    await expect(client.sessionStatus()).resolves.toBe("SCAN_QR_CODE");
+    expect(calls[0]?.init?.headers).toMatchObject({ "X-Api-Key": "key" });
+  });
+});
+
+describe("webhook (servidor real em porta efêmera)", () => {
+  const config = makeConfig();
+  const client = new WahaClient(config, { webhookPort: 0 });
+  const received: InboundMessage[] = [];
+  const statuses: string[] = [];
+
+  beforeAll(async () => {
+    await client.startWebhook(
+      (msg) => received.push(msg),
+      (status) => statuses.push(status),
+      "segredo-do-bridge",
+    );
+  });
+
+  afterAll(async () => {
+    await client.stop();
+  });
+
+  afterEach(() => {
+    received.length = 0;
+    statuses.length = 0;
+  });
+
+  function post(body: string, headers: Record<string, string> = {}): Promise<Response> {
+    return fetch(`http://127.0.0.1:${client.webhookBoundPort}${WEBHOOK_PATH}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body,
+    });
+  }
+
+  it("porta efêmera alocada e path correto", () => {
+    expect(client.webhookBoundPort).toBeGreaterThan(0);
+  });
+
+  it("entrega mensagem normalizada ao handler", async () => {
+    const res = await post(
+      JSON.stringify({
+        event: "message.any",
+        payload: { id: "M1", from: "1203630@g.us", participant: "559999999999@s.whatsapp.net", fromMe: false, body: "oi" },
+      }),
+      { "x-bridge-token": "segredo-do-bridge" },
+    );
+    expect(res.status).toBe(200);
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    expect(received[0]).toMatchObject({ chatJid: "1203630@g.us", senderJid: "559999999999@s.whatsapp.net", text: "oi", fromMe: false });
+  });
+
+  it("token errado → 403 e não entrega", async () => {
+    const res = await post(JSON.stringify({ event: "message.any", payload: { from: "1203630@g.us", body: "x" } }), {
+      "x-bridge-token": "errado",
+    });
+    expect(res.status).toBe(403);
+    expect(received).toHaveLength(0);
+  });
+
+  it("sem token configurado (vazio) → aceita sem header", async () => {
+    const open = new WahaClient(config, { webhookPort: 0 });
+    const got: InboundMessage[] = [];
+    await open.startWebhook((m) => got.push(m), undefined, "");
+    const res = await fetch(`http://127.0.0.1:${open.webhookBoundPort}${WEBHOOK_PATH}`, {
+      method: "POST",
+      body: JSON.stringify({ event: "message.any", payload: { from: "1203630@g.us", body: "livre" } }),
+    });
+    expect(res.status).toBe(200);
+    await vi.waitFor(() => expect(got).toHaveLength(1));
+    await open.stop();
+  });
+
+  it("JSON inválido → 200 e ignora", async () => {
+    const res = await post("isto não é json", { "x-bridge-token": "segredo-do-bridge" });
+    expect(res.status).toBe(200);
+    expect(received).toHaveLength(0);
+  });
+
+  it("session.status chega no handler de status", async () => {
+    const res = await post(JSON.stringify({ event: "session.status", payload: { status: "SCAN_QR_CODE" } }), {
+      "x-bridge-token": "segredo-do-bridge",
+    });
+    expect(res.status).toBe(200);
+    await vi.waitFor(() => expect(statuses).toContain("SCAN_QR_CODE"));
+  });
+
+  it("GET em outro path → 404", async () => {
+    const res = await fetch(`http://127.0.0.1:${client.webhookBoundPort}/outro`);
+    expect(res.status).toBe(404);
+  });
+});
+
+describe("WahaAdapter (ChannelAdapter)", () => {
+  it("sendMessage divide em chunks e envia por sendText", async () => {
+    const sent: Array<{ chatJid: string; text: string }> = [];
+    const { impl } = fetchMock([
+      (url, init) => {
+        if (url.includes("/api/sendText")) {
+          sent.push(JSON.parse((init?.body as string) ?? "{}") as { chatJid: string; text: string });
+          return jsonResponse({ id: "false_SUCCESS" });
+        }
+        return undefined;
+      },
+    ]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    const adapter = new WahaAdapter(client, "");
+    const text = `${"a".repeat(3990)}\n${"b".repeat(30)}`;
+    await adapter.sendMessage("1203630@g.us", text);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.text).toBe(`${"a".repeat(3990)}\n`);
+    expect(sent[1]?.text).toBe("b".repeat(30));
+    expect(sent[0]?.chatId).toBe("1203630@g.us");
+  });
+
+  it("start registra o webhook e repassa mensagens ao handler do bridge", async () => {
+    const client = new WahaClient(makeConfig(), { webhookPort: 0 });
+    const adapter = new WahaAdapter(client, "");
+    const got: InboundMessage[] = [];
+    adapter.onMessage((m) => got.push(m));
+    await adapter.start();
+    const res = await fetch(`http://127.0.0.1:${client.webhookBoundPort}${WEBHOOK_PATH}`, {
+      method: "POST",
+      body: JSON.stringify({ event: "message.any", payload: { from: "1203630@g.us", body: "via adapter" } }),
+    });
+    expect(res.status).toBe(200);
+    await vi.waitFor(() => expect(got).toHaveLength(1));
+    await adapter.stop();
+    expect(client.webhookBoundPort).toBe(0);
+  });
+});

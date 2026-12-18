@@ -1,0 +1,43 @@
+// Tipos compartilhados — fonte de verdade: docs/architecture.md.
+//
+// ownership (ciclo 2): NESTE CICLO o dono deste arquivo é o dev da branch
+// feat/subagentes-permissoes-config (plano docs/plans/ciclo2.md, passo A1).
+// Qualquer OUTRA mudança aqui continua passando pelo GESTOR — não edite
+// sem acordo.
+export type PermissionMode = "ask" | "deny-all" | "allow";
+
+export type InboundMessage = {
+  id: string;
+  chatJid: string;
+  senderJid: string;
+  fromMe: boolean;
+  text: string;
+  timestamp: number;
+};
+
+export type OutboundMessage = {
+  chatJid: string;
+  text: string;
+};
+
+/** pattern estilo glob simples, ex: "git *" */
+export type AlwaysRule = { tool: string; pattern: string };
+
+export type PermissionDecision = "once" | "always" | "reject";
+
+// Shape real do evento permission (spike A1, opencode 2.4.4):
+// { id, sessionID, action, resources, save? } — sem tool/pattern/title.
+//
+// Ciclo 2 (spike S1): `sessionID` pode ser de sessão-FILHA (subagente via
+// task tool) — o dispatcher resolve a cadeia de parentID até uma sessão
+// própria antes de despachar. `originAgent` é o nome do subagente
+// (`agent` em GET /api/session/{sid}, ex. "agro/coelhos") quando o pedido
+// veio de descendente; ausente = sessão própria do bridge.
+export type PermissionEvent = {
+  permissionID: string;
+  sessionID: string;
+  action: string;
+  resources: string[];
+  save?: string[];
+  originAgent?: string;
+};

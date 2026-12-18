@@ -1,0 +1,112 @@
+# Arquitetura e contratos técnicos
+
+Referência técnica do bridge: configuração, tipos compartilhados e contratos HTTP com a WAHA e com o OpenCode. Mudanças aqui devem vir acompanhadas dos ajustes correspondentes em `src/`.
+
+## Stack
+
+Node 24 (ESM) + TypeScript · deps runtime: `@opencode-ai/sdk@^1.19`, `better-sqlite3`, `pino`, `commander` · dev: `vitest`, `tsx`, `typescript`, `@types/better-sqlite3`.
+
+Scripts: `npm run test` (vitest), `npm run build` (tsc), `npm run lint` (eslint flat + typescript-eslint).
+
+## Visão geral
+
+```
+Grupo WhatsApp ⇄ WAHA (local, X-Api-Key) ⇄ Bridge (Node/TS: webhook :8932 + SQLite + QR live :8933) ⇄ opencode serve (Basic auth, eventos permission)
+```
+
+Componentes principais em `src/`:
+
+| Módulo | Responsabilidade |
+|---|---|
+| `config.ts` | Leitura/validação das envs (falha no startup com `ConfigError` nomeando a variável). Sem dotenv: lê `process.env` direto. |
+| `types.ts` | Tipos compartilhados (abaixo). |
+| `waha-client.ts` | Cliente HTTP da WAHA; resolução do grupo alvo por nome (`resolveGroupJid`, via `GET /api/{session}/chats?limit=100`); `listChats()`. |
+| `bridge.ts` | Orquestração: mensagens recebidas → classificação → prompt/permissão → resposta. |
+| `permissions.ts` | Fluxo ask/SIM/NÃO/SEMPRE + timeout fail-closed; regras SEMPRE do store. |
+| `store.ts` | SQLite: regras SEMPRE, donos, chats, sessões. |
+| `sent-ids.ts` | Anti-eco por id de mensagem (`classifyFromMe` — fonte única). |
+| `commands.ts` | Comandos `/` no WhatsApp (só dono). |
+| `cli.ts` | `wa-bridge login \| status \| permissions`. |
+| `qrlive.ts` | Página local de login com QR (bind `127.0.0.1`). |
+
+## Env / config (src/config.ts)
+
+```
+WAHA_URL=http://127.0.0.1:3000
+WAHA_API_KEY=            # obrigatória
+WAHA_SESSION=bridge     # nome da sessão WhatsApp na WAHA (default: bridge)
+WAHA_WEBHOOK_PORT=8932   # server HTTP do bridge, bind 127.0.0.1, só para receber webhook do WAHA
+GROUP_NAME=IA            # grupo alvo; resolvido nome→JID no boot
+GROUP_JID=               # override manual (termina em @g.us); vazio + GROUP_NAME → resolve no boot
+OWNER_JIDS=              # lista separada por vírgula: número ou LID (ex: SEU_NUMERO@s.whatsapp.net,SEU_LID@lid)
+BOT_JID=                 # JID do bot; necessário para multi-chat/anti-eco de self-chat
+BOT_NAME=OpenCode        # nome exibido nas perguntas de permissão (default: OpenCode)
+OPENCODE_URL=http://127.0.0.1:4096
+OPENCODE_DIRECTORY=      # diretório de trabalho do OpenCode (opcional)
+OPENCODE_USERNAME= / OPENCODE_PASSWORD=   # Basic auth no opencode serve
+PERMISSION_MODE=ask      # ask | deny-all | allow
+PERMISSION_TIMEOUT_MS=60000
+DB_PATH=~/.local/share/wa-bridge/bridge.sqlite3
+RATE_LIMIT_PER_MIN=10
+LOG_LEVEL=info
+BRIDGE_WEBHOOK_TOKEN=    # vazio = webhook sem validação; com valor, exige X-Bridge-Token
+QR_LIVE_PORT=8933
+```
+
+Config inválida (API key vazia, `PERMISSION_MODE` inválida, `ask` sem `OWNER_JIDS`, `GROUP_JID` malformado, grupo sem nome e sem JID) → erro claro no startup.
+
+Notas de validação:
+
+- `GROUP_JID` vazio/placeholder é aceito quando `GROUP_NAME` está presente — quem valida a resolução nome→JID é o boot (`resolveGroupJid`, `waha-client.ts`). Ambos vazios → rejeita. JID presente e malformado (sem `@g.us`) → rejeita sempre.
+- JIDs/números são normalizados para a **user part** (antes do `@`): cobre `@s.whatsapp.net` e `@lid`. Self-chat ("message yourself") = user parts iguais entre `BOT_JID` e o chat.
+- Boot com chats registrados no store e `BOT_JID` vazio loga WARN e segue (modo monousuário legado).
+
+## Tipos compartilhados (src/types.ts)
+
+```ts
+export type PermissionMode = "ask" | "deny-all" | "allow";
+export type InboundMessage = { id: string; chatJid: string; senderJid: string; fromMe: boolean; text: string; timestamp: number };
+export type OutboundMessage = { chatJid: string; text: string };
+export type AlwaysRule = { tool: string; pattern: string };  // glob simples, ex: "git *"
+export type PermissionDecision = "once" | "always" | "reject";
+export type PermissionEvent = { permissionID: string; sessionID: string; action: string; resources: string[]; save?: string[] };
+```
+
+## Contrato OpenCode (validado ao vivo: opencode 2.4.4 + SDK 1.19.6)
+
+- **Auth**: Basic (usuário/senha via `OPENCODE_USERNAME`/`OPENCODE_PASSWORD`). O bridge SEMPRE manda Basic.
+- **Sessão com ruleset**: criar sessão via **HTTP cru** (o SDK 1.19.6 não aceita): `POST /api/session` com `permissions: [{ action: "*", resource: "*", effect: "ask" }]` (`deny-all` → `"deny"`; `allow` → `"allow"`).
+- **Evento de permissão**: `permission.asked` (SSE), payload em `data`: `{ id, sessionID, action: "shell", resources: ["<comando>"], save: ["echo *"], source: { type: "tool", messageID, id: callID } }`.
+- **Responder**: `POST /api/session/{sid}/permission/{rid}/reply` com body `{ decision: "once" | "always" | "reject" }` → 204. SIM=once, SEMPRE=always (persistido no store), NÃO/timeout=reject.
+- **Stream de eventos é GLOBAL** (inclui sessões de CLI local) — o bridge filtra por `sessionID` das sessões que ele criou.
+- O SDK `@opencode-ai/sdk` 1.19.6 está dessincronizado do servidor 2.4.4 (rotas antigas, body keys erradas) — usar HTTP cru para tudo, exceto `event.subscribe`.
+
+## Contrato WAHA (HTTP)
+
+- Base: `WAHA_URL`, header `X-Api-Key: WAHA_API_KEY`. Sessão: `WAHA_SESSION`.
+- **Enviar**: `POST /api/sendText` `{ session, chatId, text }`. A resposta é um `WAMessage` com `id` no topo — o bridge grava todo id devolvido em `SentIds.record` (chunking pode devolver N ids).
+- **Receber**: webhook `POST http://127.0.0.1:{WAHA_WEBHOOK_PORT}/webhooks/waha` — eventos `message` (configurar na WAHA `WHATSAPP_HOOK_URL` + `WHATSAPP_HOOK_EVENTS=message,session.status`; **não existe** `WAHA_WEBHOOK_GLOBAL_*`).
+  - Normalização para `InboundMessage`: o payload varia entre engines — aceitar `from`/`payload.from` como chatJid; remetente em `payload._data.participant` OU `payload.sender`; `fromMe` em `payload.fromMe` OU `payload._data.key?.fromMe`. Casar remetente por sufixo de JID: `numero@s.whatsapp.net` OU `@lid`.
+  - Com `BRIDGE_WEBHOOK_TOKEN` setado, exigir header `X-Bridge-Token` igual (403 divergindo — a WAHA retenta). Configure junto com `WHATSAPP_HOOK_CUSTOM_HEADERS` na WAHA.
+- **QR**: `GET /api/{session}/auth/qr` (`Accept: application/json` → `{mimetype, data}` base64; `?format=raw` → `{value}`). Expira rápido → refetch periódico na página de QR live e em `session.status=SCAN_QR_CODE`.
+- **Chats**: `GET /api/{session}/chats?limit=100` (não existe `GET /api/chats` sem session). Usado por `resolveGroupJid` e `listChats()` (mantém grupos `@g.us` e chats com nome).
+- **Health**: `GET /api/sessions/{session}` → `status` ∈ `WORKING | SCAN_QR_CODE | FAILED | ...`.
+
+## Regras de grupo
+
+- Multi-chat: processa o grupo alvo + chats registrados no store + self-chat do dono. Sem `BOT_JID`, chats registrados são descartados (modo monousuário legado).
+- **Execução só por dono** (`OWNER_JIDS` + donos do store, normalizando número↔LID). Não-dono: texto vai para buffer de contexto, nunca vira prompt nem decisão.
+- `fromMe=true` → ignorar (anti-eco por id via `SentIds`; fallback: classificação por chatJid == self-chat).
+- Subagentes: a permissão do subagente propaga para o fluxo de ask e a pergunta no grupo mostra **quem** pediu.
+- Dedupe de mensagens e rate limit (`RATE_LIMIT_PER_MIN`) — excedente ignorado com aviso 1x por minuto.
+
+### Comandos `/` (só dono)
+
+`/help` · `/status` · `/owners` · `/add-owner <jid|número>` · `/remove-owner <jid|número>` · `/chats` · `/add-chat <número> [nome]` · `/remove-chat <número|nome>` · `/groups` · `/add-group <nome>` · `/remove-group <nome>` · `/permissions` · `/revoke [padrão]`
+
+## Fluxo de permissão (modo ask)
+
+1. Boot: resolve `GROUP_NAME` → JID, valida envs, abre store, conecta ao OpenCode (sessão com ruleset `ask`).
+2. Evento `permission.asked` → pergunta postada no grupo (ou auto-resposta se casar regra SEMPRE no store).
+3. Resposta do dono no grupo → `POST .../reply {decision}` → 204.
+4. Timeout (`PERMISSION_TIMEOUT_MS`) → `reject` (**fail-closed**).

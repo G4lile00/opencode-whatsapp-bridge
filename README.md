@@ -1,0 +1,143 @@
+# opencode-whatsapp-bridge
+
+**Bridge WhatsApp ↔ OpenCode com aprovação humana de permissões direto no grupo.**
+
+Conecta um grupo WhatsApp (via [WAHA](https://waha.devlike.pro/) rodando localmente) a um servidor `opencode serve`. Quando o agente precisa executar algo sensível (shell, escrita de arquivo), a pergunta de permissão vira uma mensagem no grupo — você responde **SIM**, **NÃO** ou **SEMPRE** e a decisão volta para o OpenCode. Sem resposta até o timeout? **Rejeita** (fail-closed).
+
+## Arquitetura
+
+```
+┌──────────────┐  webhook (HTTP)   ┌─────────────────────────────┐  Basic auth      ┌───────────────┐
+│ Grupo WhatsApp│ ⇄  X-Api-Key     │  Bridge (Node 24 + TS)      │ ⇄  eventos       │ opencode serve│
+│  (você + bot) │   WAHA local     │  · webhook :8932 (127.0.0.1)│    permission    │  (local :4096)│
+└──────────────┘                   │  · SQLite (regras SEMPRE)   │    .asked        └───────────────┘
+                                   │  · QR live :8933 (127.0.0.1)│
+                                   └─────────────────────────────┘
+```
+
+**Fluxo de permissão (modo `ask`):**
+
+1. Bridge cria a sessão no OpenCode com ruleset `ask`.
+2. OpenCode emite evento `permission.asked` (SSE).
+3. Bridge posta a pergunta no grupo WhatsApp: *quem* pediu, *o quê* (subagentes incluídos — a permissão do subagente propaga e mostra quem solicitou).
+4. Você responde no grupo: **SIM** → `once` · **SEMPRE** → `always` (persistido em SQLite, auto-responde sem WhatsApp) · **NÃO** → `reject`.
+5. Timeout (`PERMISSION_TIMEOUT_MS`, default 60s) → **`reject`**. Falha sempre para o lado seguro.
+
+## Features
+
+- **Modos de permissão**: `ask` (pergunta no grupo), `deny-all` e `allow` (`PERMISSION_MODE`).
+- **Pergunta SIM/NÃO/SEMPRE** postada no grupo WhatsApp; **timeout → reject** (fail-closed).
+- **Regras SEMPRE persistidas** em SQLite com auto-resposta local (sem depender do WhatsApp).
+- **Multi-chat**: donos e chats registrados no store, incluindo self-chat do dono ("message yourself").
+- **Subagentes**: permissão propaga e a pergunta mostra quem pediu.
+- **Anti-eco por id de mensagem** (`SentIds`) + dedupe — o bridge não reage às próprias mensagens.
+- **Rate limit** de mensagens (`RATE_LIMIT_PER_MIN`).
+- **QR live**: página local de login para escanear o QR (`wa-bridge login`).
+- **Webhook com token opcional** (`BRIDGE_WEBHOOK_TOKEN`).
+
+## Requisitos
+
+- **Node >= 24**
+- **WAHA** rodando localmente (fonte ou Docker), com API key.
+- **opencode serve** local (a versão validada é a 2.4.x).
+
+## Instalação
+
+```bash
+git clone https://github.com/G4lile00/opencode-whatsapp-bridge.git
+cd opencode-whatsapp-bridge
+npm ci
+npm run build
+```
+
+Configure as variáveis de ambiente (veja `.env.example` e a tabela abaixo) e suba o bridge:
+
+```bash
+npm run dev        # desenvolvimento (tsx watch)
+# ou, após o build:
+node dist/index.js
+```
+
+## Configuração
+
+Todas as variáveis (defaults em `src/config.ts`; exemplo completo em `.env.example`):
+
+| Variável | Default | Obrigatória | Descrição |
+|---|---|---|---|
+| `WAHA_URL` | `http://127.0.0.1:3000` | não | URL base da WAHA. |
+| `WAHA_API_KEY` | — | **sim** | API key da WAHA (header `X-Api-Key`). |
+| `WAHA_SESSION` | `bridge` | não | Nome da sessão WhatsApp na WAHA. |
+| `GROUP_NAME` | `IA` | não | Nome do grupo alvo, resolvido para JID no boot via WAHA. |
+| `GROUP_JID` | — | não | Override manual do JID do grupo (deve terminar em `@g.us`). Vazio + `GROUP_NAME` presente → resolve no boot. |
+| `OWNER_JIDS` | — | no modo `ask` | JIDs/números dos donos, separados por vírgula (`numero@s.whatsapp.net` ou `@lid`). Só dono aprova e usa comandos. |
+| `BOT_NAME` | `OpenCode` | não | Nome exibido nas perguntas de permissão no WhatsApp. |
+| `BOT_JID` | — | recomendado | JID do bot (número puro ou JID). Necessário para multi-chat e anti-eco do self-chat. |
+| `OPENCODE_URL` | `http://127.0.0.1:4096` | não | URL do `opencode serve`. |
+| `OPENCODE_DIRECTORY` | — | não | Diretório de trabalho das sessões OpenCode. |
+| `OPENCODE_USERNAME` / `OPENCODE_PASSWORD` | — | recomendado | Basic auth do `opencode serve`. |
+| `PERMISSION_MODE` | `ask` | não | `ask` \| `deny-all` \| `allow`. |
+| `PERMISSION_TIMEOUT_MS` | `60000` | não | Timeout da pergunta; expirou = reject. |
+| `DB_PATH` | `~/.local/share/wa-bridge/bridge.sqlite3` | não | Banco SQLite (regras SEMPRE, chats, donos). |
+| `RATE_LIMIT_PER_MIN` | `10` | não | Mensagens/min do dono; excedente ignorado com aviso. |
+| `LOG_LEVEL` | `info` | não | Nível de log. |
+| `BRIDGE_WEBHOOK_TOKEN` | vazio | recomendado | Se setado, exige header `X-Bridge-Token` no webhook (configure `WHATSAPP_HOOK_CUSTOM_HEADERS` na WAHA). |
+| `QR_LIVE_PORT` | `8933` | não | Porta da página de QR live (bind sempre `127.0.0.1`). |
+| `WAHA_WEBHOOK_PORT` | `8932` | não | Porta do servidor HTTP do bridge que recebe o webhook da WAHA (bind `127.0.0.1`). |
+
+## Uso
+
+### CLI (`wa-bridge`)
+
+```bash
+wa-bridge login        # sobe http://127.0.0.1:8933/ com o QR live e aguarda conectar
+wa-bridge status       # status do WAHA e do OpenCode
+wa-bridge permissions list            # lista regras SEMPRE
+wa-bridge permissions revoke <padrão> # revoga regras SEMPRE que casam o padrão (glob simples)
+```
+
+### Comandos no WhatsApp (só o dono)
+
+```
+/help                          lista os comandos
+/status                        status geral
+/owners                        lista donos
+/add-owner <jid|número>        adiciona dono
+/remove-owner <jid|número>     remove dono
+/chats                         chats registrados
+/add-chat <número> [nome]      registra chat
+/remove-chat <número|nome>     remove chat
+/groups                        grupos do WhatsApp
+/add-group <nome>              registra grupo como chat alvo
+/remove-group <nome>           remove grupo
+/permissions                   lista regras SEMPRE
+/revoke [padrão]               revoga regra SEMPRE
+```
+
+### Aprovação no grupo
+
+Quando o agente pede permissão, chega algo como:
+
+> 🔐 **OpenCode** quer executar `shell`: `rm -rf ./build`
+> Responda SIM / NÃO / SEMPRE (60s)
+
+- **SIM** → aprova só esta vez.
+- **SEMPRE** → grava regra no SQLite (ex.: `[shell] rm -rf ./build`); próximas idênticas são auto-aprovadas. Revogue com `/revoke <padrão>`.
+- **NÃO** (ou silêncio até o timeout) → rejeita.
+
+## ⚠️ Segurança — leia antes de usar
+
+- **Fail-closed por design**: sem resposta dentro do timeout, a permissão é **rejeitada**. É isso que garante que um WhatsApp fora do ar nunca vire "aprova tudo".
+- **`PERMISSION_MODE=allow` desliga TODA aprovação humana.** Use só em ambiente descartável.
+- **Regras SEMPRE genéricas auto-aprovam tudo.** Uma regra como `bash *` (ou padrões muito largos) remove o elo humano. Prefira padrões específicos e revise com `/permissions`.
+- **O ruleset do agente no OpenCode é o elo real de segurança.** O bridge é uma camada de conveniência de aprovação — o que define o que pede permissão é a config do agente/servidor. Não trate o bridge como sandbox.
+- Por padrão tudo escuta em `127.0.0.1`. Não exponha o webhook do bridge, a página de QR ou a WAHA para a rede. Veja [SECURITY.md](SECURITY.md).
+
+## Documentação
+
+- [docs/architecture.md](docs/architecture.md) — contratos técnicos (env, tipos, HTTP da WAHA e do OpenCode, regras de grupo).
+- [SECURITY.md](SECURITY.md) — modelo de ameaças e como reportar vulnerabilidades.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — como contribuir.
+
+## Licença
+
+[MIT](LICENSE) — © 2026 opencode-whatsapp-bridge contributors
