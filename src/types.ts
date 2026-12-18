@@ -19,7 +19,7 @@ export type InboundMessage = {
    * rótulo default (ex.: "[imagem]"). NUNCA influencia permissões — mídia é
    * conteúdo do prompt e segue as mesmas regras de dono/chat.
    */
-  media?: { mimetype: string; filename?: string; size?: number };
+  media?: { mimetype: string; filename?: string; size?: number; url?: string };
 };
 
 export type OutboundMessage = {

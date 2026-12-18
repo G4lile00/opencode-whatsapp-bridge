@@ -216,7 +216,11 @@ export class OpencodeHttpClient implements OpenCodeClient {
     return { sessionID };
   }
 
-  async prompt(sessionID: string, parts: Array<{ type: "text"; text: string }>): Promise<PromptPart[]> {
+  async prompt(
+    sessionID: string,
+    parts: Array<{ type: "text"; text: string }>,
+    opts?: { timeoutMs?: number },
+  ): Promise<PromptPart[]> {
     // POST /api/session/{id}/prompt — server 2.4.4 espera {text}, não {parts}
     // (spike A1). Texto do bridge chega como parts [{type:"text"}]; junta.
     const text = parts
@@ -292,8 +296,11 @@ export class OpencodeHttpClient implements OpenCodeClient {
         finish(result);
       };
       this.listeners.add(listener);
-      if (this.promptTimeoutMs > 0) {
-        timer = setTimeout(() => finish(textPartsFrom(endedByKey)), this.promptTimeoutMs);
+      // Timeout por chamada (mídia usa PROMPT_MEDIA_TIMEOUT_MS, maior —
+      // ciclo feat/media): fallback é o promptTimeoutMs do construtor.
+      const timeoutMs = opts?.timeoutMs ?? this.promptTimeoutMs;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => finish(textPartsFrom(endedByKey)), timeoutMs);
       }
       void (async () => {
         try {

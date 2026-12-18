@@ -86,6 +86,9 @@ type WahaMediaFields = {
   mimetype?: unknown;
   filename?: unknown;
   size?: unknown;
+  /** NOWEB: payload.media = { url: ".../api/files?file=..." } (FileController). */
+  media?: { url?: unknown } | null;
+  url?: unknown;
 };
 
 /** Rótulo default por família de mimetype (sem caption no WhatsApp). */
@@ -122,10 +125,19 @@ export function normalizeMedia(
         : undefined;
   const sizeRaw = typeof fields.size === "number" ? fields.size : typeof data.size === "number" ? data.size : undefined;
   const size = sizeRaw !== undefined && Number.isFinite(sizeRaw) && sizeRaw >= 0 ? sizeRaw : undefined;
+  const urlRaw =
+    (typeof fields.media === "object" && fields.media !== null && typeof fields.media.url === "string" && fields.media.url !== ""
+      ? fields.media.url
+      : undefined) ??
+    (typeof fields.url === "string" && fields.url !== "" ? fields.url : undefined) ??
+    (typeof data.media === "object" && data.media !== null && typeof data.media.url === "string" && data.media.url !== ""
+      ? data.media.url
+      : undefined);
   return {
     mimetype,
     ...(filename !== undefined ? { filename } : {}),
     ...(size !== undefined ? { size } : {}),
+    ...(urlRaw !== undefined ? { url: urlRaw } : {}),
   };
 }
 

@@ -475,11 +475,13 @@ describe("WahaClient.downloadMedia (A2)", () => {
 
   it("timeout estourado → erro (não fica pendurado)", async () => {
     const cfg = makeConfig();
-    const slow = vi.fn(async () => {
-      await new Promise((r) => setTimeout(r, 200));
-      return new Response(Buffer.from("late"));
+    // Mock honra AbortSignal como o fetch real (AbortSignal.timeout aborta).
+    const slow = vi.fn((_url: string, init?: RequestInit): Promise<Response> => {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+      });
     }) as unknown as typeof fetch;
     const client = new WahaClient(cfg, { fetchImpl: slow });
-    await expect(client.downloadMedia({ file: "x" }, { maxBytes: 10, timeoutMs: 10 })).rejects.toThrow();
+    await expect(client.downloadMedia({ file: "x" }, { maxBytes: 10, timeoutMs: 20 })).rejects.toThrow();
   }, 5000);
 });
