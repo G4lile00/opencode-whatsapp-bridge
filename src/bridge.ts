@@ -336,16 +336,22 @@ export function startBridge(deps: {
 
   const EMPTY_REPLY_TEXT = "OpenCode respondeu sem conteúdo de texto — verifique os logs do bridge.";
 
+  /** Prompt pronto para a fila: só texto OU texto + anexo de mídia. */
+  type PreparedPrompt =
+    | { kind: "text"; text: string }
+    | { kind: "media"; attachment: MediaAttachment; promptText: string };
+
   /**
-   * Mídia (feat/media, A4/A5): prepara o anexo ANTES do prompt. A mídia
+   * Mídia (feat/media, A4/A5): prepara o prompt ANTES de enfileirar. A mídia
    * chega aqui só DEPOIS das regras de permissão/chat (nunca pula
-   * GroupPermissionHandler/PERMISSION_MODE). Falha tipada → fallback com
-   * mensagem clara no chat e SEM prompt (nunca silêncio).
+   * GroupPermissionHandler/PERMISSION_MODE). Retorno discriminado:
+   * - {kind:"text"}  → prompt só texto (comportamento pré-mídia);
+   * - {kind:"media"} → prompt com addendum de anexo (timeout maior);
+   * - null           → fallback já enviado ao chat, NÃO enfileira prompt.
+   * Falha tipada → fallback com mensagem clara (nunca silêncio).
    */
-  async function prepareMedia(
-    msg: InboundMessage,
-  ): Promise<{ attachment: MediaAttachment; promptText: string } | null> {
-    if (msg.media === undefined) return { attachment: null as unknown as MediaAttachment, promptText: msg.text };
+  async function prepareMedia(msg: InboundMessage): Promise<PreparedPrompt | null> {
+    if (msg.media === undefined) return { kind: "text", text: msg.text };
     if (media === undefined) {
       logger?.warn({ chatJid: msg.chatJid, id: msg.id }, "mídia recebida sem serviço de mídia configurado");
       await sendTo(msg.chatJid, mediaFallbackMessage("disabled"));
@@ -357,7 +363,7 @@ export function startBridge(deps: {
         { chatJid: msg.chatJid, id: msg.id, path: attachment.path, frames: attachment.frames?.length ?? 0 },
         "mídia salva para prompt",
       );
-      return { attachment, promptText: msg.text + mediaPromptAddendum(attachment) };
+      return { kind: "media", attachment, promptText: msg.text + mediaPromptAddendum(attachment) };
     } catch (err) {
       if (err instanceof MediaTooLargeError) {
         logger?.warn({ err, chatJid: msg.chatJid }, "mídia excede limite de tamanho");
@@ -376,14 +382,13 @@ export function startBridge(deps: {
     }
   }
 
-  function enqueueOwnerPrompt(
-    text: string,
-    chatJid: string,
-    mediaInfo?: { attachment: MediaAttachment; promptText: string },
-  ): void {
-    const attachment = mediaInfo?.attachment ?? null;
-    const promptText = mediaInfo?.promptText ?? text;
-    const promptTimeoutMs = attachment !== null ? config.promptMediaTimeoutMs : undefined;
+  /** Enfileira o prompt já preparado (só texto nunca ganha timeout de mídia). */
+  function enqueuePreparedPrompt(prepared: PreparedPrompt, chatJid: string): void {
+    // Narrowing fora dos closures (o .then/.finally não estreitam a união).
+    const promptText = prepared.kind === "media" ? prepared.promptText : prepared.text;
+    const hasAttachment = prepared.kind === "media";
+    const attachment = hasAttachment ? prepared.attachment : null;
+    const promptTimeoutMs = prepared.kind === "media" ? config.promptMediaTimeoutMs : undefined;
     queue = queue
       .then(() => ensureSession(chatJid))
       .then((sessionID) =>
@@ -525,7 +530,7 @@ export function startBridge(deps: {
       // Mídia (A4): anexo preparado DEPOIS das regras de permissão/chat.
       void prepareMedia(msg).then((prepared) => {
         if (prepared === null) return;
-        enqueueOwnerPrompt(msg.text, msg.chatJid, prepared);
+        enqueuePreparedPrompt(prepared, msg.chatJid);
       });
       return;
     }
@@ -573,7 +578,7 @@ export function startBridge(deps: {
     logger?.info({ chatJid: msg.chatJid, texto: msg.text.slice(0, 80) }, "prompt do dono aceito");
     void prepareMedia(msg).then((prepared) => {
       if (prepared === null) return;
-      enqueueOwnerPrompt(msg.text, msg.chatJid, prepared);
+      enqueuePreparedPrompt(prepared, msg.chatJid);
     });
   }
 
