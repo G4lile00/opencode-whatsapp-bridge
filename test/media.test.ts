@@ -1,5 +1,6 @@
 // Testes do serviço de mídia (feat/media — A3/A5/A6/A8).
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,6 +8,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   extensionForMimetype,
+  extractVideoKeyframes,
+  hasFfmpeg,
   isBridgeMediaFile,
   isSupportedMediaMimetype,
   mediaFallbackMessage,
@@ -139,5 +142,74 @@ describe("mediaFallbackMessage", () => {
     expect(mediaFallbackMessage("unsupported", "application/zip")).toMatch(/imagem, áudio, vídeo e PDF/);
     expect(mediaFallbackMessage("video", "ffmpeg ausente")).toMatch(/frames/i);
     expect(mediaFallbackMessage("disabled")).toMatch(/não está habilitado/i);
+  });
+});
+
+// ---- A6: limpeza de tmp com guard anti path traversal ----
+
+describe("isBridgeMediaFile / MediaService.cleanup (A6)", () => {
+  const dir = () => makeTmp();
+
+  it("aceita só media-<uuid>.<ext> DENTRO de tmpDir", () => {
+    const d = dir();
+    expect(isBridgeMediaFile(d, join(d, "media-123e4567-e89b-42d3-a456-426614174000.png"))).toBe(true);
+    expect(isBridgeMediaFile(d, join(d, "media-123e4567-e89b-42d3-a456-426614174000-frame-01.jpg"))).toBe(true);
+  });
+
+  it("rejeita path traversal, nomes estranhos e arquivos fora do tmpDir", () => {
+    const d = dir();
+    expect(isBridgeMediaFile(d, join(d, "..", "media-123e4567-e89b-42d3-a456-426614174000.png"))).toBe(false);
+    expect(isBridgeMediaFile(d, join(d, "outro-arquivo.png"))).toBe(false);
+    expect(isBridgeMediaFile(d, join(d, "media-nao-uuid.png"))).toBe(false);
+    expect(isBridgeMediaFile(d, "/etc/passwd")).toBe(false);
+    expect(isBridgeMediaFile(d, join(makeTmp(), "media-123e4567-e89b-42d3-a456-426614174000.png"))).toBe(false);
+  });
+
+  it("cleanup apaga arquivos gerados e IGNORA caminhos bloqueados pelo guard", () => {
+    const d = dir();
+    mkdirSync(d, { recursive: true });
+    const ok = join(d, "media-123e4567-e89b-42d3-a456-426614174000.png");
+    writeFileSync(ok, "x");
+    const svc = new MediaService({ client: fakeDownloader(), tmpDir: d, maxBytes: 100 });
+    svc.cleanup([ok, join(d, "..", "media-123e4567-e89b-42d3-a456-426614174000.png"), "/etc/passwd"]);
+    expect(existsSync(ok)).toBe(false);
+  });
+
+  it("cleanup com undefined/string única funciona (best-effort, sem lançar)", () => {
+    const d = dir();
+    const svc = new MediaService({ client: fakeDownloader(), tmpDir: d, maxBytes: 100 });
+    expect(() => svc.cleanup(undefined)).not.toThrow();
+    expect(() => svc.cleanup("/nao/existe/media-123e4567-e89b-42d3-a456-426614174000.png")).not.toThrow();
+  });
+});
+
+// ---- A8: extração de keyframes de vídeo via ffmpeg ----
+
+describe("extractVideoKeyframes (A8)", () => {
+  it("extrai até N keyframes jpg de um vídeo de teste", async (ctx) => {
+    if (!(await hasFfmpeg())) ctx.skip(); // ambiente sem ffmpeg: outro teste cobre o erro claro
+    const d = makeTmp();
+    const video = join(d, "media-123e4567-e89b-42d3-a456-426614174000.mp4");
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn("ffmpeg", [
+        "-y", "-f", "lavfi", "-i", "testsrc=duration=2:size=128x72:rate=5",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", video,
+      ], { stdio: "ignore" });
+      child.on("error", reject);
+      child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg ${code}`))));
+    });
+    const frames = await extractVideoKeyframes(video, d, 3);
+    expect(frames.length).toBeGreaterThan(0);
+    expect(frames.length).toBeLessThanOrEqual(3);
+    for (const f of frames) {
+      expect(isBridgeMediaFile(d, f)).toBe(true);
+      expect(existsSync(f)).toBe(true);
+    }
+  }, 30_000);
+
+  it("sem ffmpeg disponível → erro claro", async (ctx) => {
+    if (await hasFfmpeg()) ctx.skip(); // ambiente com ffmpeg: caminho anterior cobre
+    const d = makeTmp();
+    await expect(extractVideoKeyframes(join(d, "v.mp4"), d, 3)).rejects.toThrow(/ffmpeg não encontrado/);
   });
 });

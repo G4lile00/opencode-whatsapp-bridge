@@ -160,8 +160,8 @@ export async function extractVideoKeyframes(
     videoPath,
     "-vf",
     "scale=1280:-2",
-    "-vsync",
-    "vfr",
+    "-fps_mode",
+    "vfr", // (ffmpeg ≥5/8; -vsync foi removido no 8.x)
     "-frames:v",
     String(count),
     "-q:v",
