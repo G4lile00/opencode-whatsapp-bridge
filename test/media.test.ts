@@ -1,5 +1,5 @@
 // Testes do serviço de mídia (feat/media — A3/A5/A6/A8).
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
