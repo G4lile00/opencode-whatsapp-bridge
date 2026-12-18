@@ -124,6 +124,39 @@ Quando o agente pede permissão, chega algo como:
 - **SEMPRE** → grava regra no SQLite (ex.: `[shell] rm -rf ./build`); próximas idênticas são auto-aprovadas. Revogue com `/revoke <padrão>`.
 - **NÃO** (ou silêncio até o timeout) → rejeita.
 
+## Mídia
+
+O bridge aceita mídia enviada pelo WhatsApp e a entrega ao OpenCode como
+**arquivo em disco + instrução textual no prompt** (o servidor 2.4.4 aceita
+apenas `{text}` no POST /prompt — detalhes em `docs/architecture.md`).
+
+**Tipos suportados:** `image/*`, `audio/*`, `video/*` e `application/pdf`.
+Outros mimetypes recebem uma mensagem explicando os tipos aceitos.
+
+**Como funciona:**
+1. Mensagem com mídia passa pelas MESMAS regras de sempre (dono/chat-only,
+   `PERMISSION_MODE`, dedupe, rate limit) — mídia nunca pula permissões.
+2. O bridge baixa o arquivo via WAHA (`GET /api/files`) e grava em
+   `MEDIA_TMP_DIR` (default: `tmp/` ao lado do `DB_PATH`).
+3. Vídeo: o bridge extrai até `MEDIA_VIDEO_FRAMES` keyframes com ffmpeg
+   (ffmpeg precisa estar no PATH; sem ele, mensagem clara de erro).
+4. O prompt ganha um addendum textual com o(s) caminho(s) do(s) arquivo(s)
+   e o mimetype — o agente OpenCode lê do disco.
+5. Após o ciclo (resposta, timeout ou erro), os arquivos são apagados.
+
+**Limites e envs:** `MEDIA_MAX_MB` (default 20; excedente → mensagem de
+limite), `MEDIA_TMP_DIR`, `PROMPT_MEDIA_TIMEOUT_MS` (default 240000),
+`MEDIA_VIDEO_FRAMES` (default 3).
+
+**Limitações conhecidas:**
+- Áudio: o bridge envia o arquivo e instrui o agente a transcrever SE ele
+  tiver capability para isso; não há transcrição garantida (sem integração
+  com API externa de STT por enquanto).
+- Vídeo: frames são keyframes em ordem de aparição, sem timestamp exato
+  por frame; vídeos muito curtos podem gerar 1 frame.
+- Qualquer falha (download, tamanho, tipo, ffmpeg) responde com mensagem
+  explícita no chat — o bridge nunca fica em silêncio.
+
 ## ⚠️ Segurança — leia antes de usar
 
 - **Fail-closed por design**: sem resposta dentro do timeout, a permissão é **rejeitada**. É isso que garante que um WhatsApp fora do ar nunca vire "aprova tudo".
