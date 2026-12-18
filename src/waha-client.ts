@@ -323,13 +323,39 @@ export class WahaClient {
    * — defesa contra servidores sem/mentindo content-length). Timeout
    * dedicado (default 30s) via AbortSignal. Retorna Buffer.
    */
+  /**
+   * resolveMediaUrl: URL relativa → resolvida contra baseUrl; absoluta →
+   * aceita SOMENTE se o origin bate com o da WAHA (defesa contra payload
+   * manipulado roubar o X-Api-Key). Divergente → WahaError com o motivo.
+   */
+  private resolveMediaUrl(raw: string): string {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw, this.baseUrl);
+    } catch {
+      throw new WahaError(`URL de mídia inválida no payload: ${raw.slice(0, 120)}`);
+    }
+    const baseOrigin = new URL(this.baseUrl).origin;
+    if (parsed.origin !== baseOrigin) {
+      throw new WahaError(
+        `URL de mídia com origin estranho (${parsed.origin} ≠ ${baseOrigin}) — recusada para não vazar a API key`,
+      );
+    }
+    return parsed.toString();
+  }
+
   async downloadMedia(
     ref: { url?: string; file?: string },
     opts: { maxBytes: number; timeoutMs?: number },
   ): Promise<Buffer> {
     const raw = ref.url ?? (ref.file ? `${this.baseUrl}/api/files?file=${encodeURIComponent(ref.file)}` : "");
     if (raw === "") throw new WahaError("downloadMedia: sem url nem file de mídia no payload");
-    const url = raw.startsWith("http") ? raw : `${this.baseUrl}${raw}`;
+    // Segurança (revisão five-axis): `media.url` vem do PAYLOAD do webhook —
+    // nunca enviar X-Api-Key contra origin diferente da própria WAHA
+    // (repo público = vazamento de credencial se o payload for manipulado).
+    // URL relativa é resolvida contra baseUrl; URL absoluta de outro origin
+    // → WahaError claro (caller traduz em fallback "não consegui baixar").
+    const url = this.resolveMediaUrl(raw);
     const timeoutMs = opts.timeoutMs ?? 30_000;
     const res = await this.fetchImpl(url, {
       headers: this.headers(),

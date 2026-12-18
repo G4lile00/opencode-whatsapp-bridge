@@ -473,6 +473,37 @@ describe("WahaClient.downloadMedia (A2)", () => {
     await expect(client.downloadMedia({}, { maxBytes: 10 })).rejects.toThrow(/sem url nem file/);
   });
 
+  it("URL absoluta de origin estranho é RECUSADA sem receber a API key (revisão five-axis)", async () => {
+    const cfg = makeConfig({ WAHA_URL: "http://127.0.0.1:3000" });
+    const calls: Array<{ url: string; headers?: Record<string, string> }> = [];
+    const impl = vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
+      calls.push({ url, headers: init?.headers as Record<string, string> | undefined });
+      return new Response(Buffer.from("leaked"), { status: 200 });
+    }) as unknown as typeof fetch;
+    const client = new WahaClient(cfg, { fetchImpl: impl });
+    await expect(
+      client.downloadMedia(
+        { url: "https://evil.example.com/api/files?file=steal" },
+        { maxBytes: 1024 },
+      ),
+    ).rejects.toThrow(/origin estranho/);
+    // Nenhum request saiu com o X-Api-Key contra o origin estranho.
+    expect(calls).toHaveLength(0);
+  });
+
+  it("URL relativa é resolvida contra o baseUrl da WAHA (origin igual, aceita)", async () => {
+    const cfg = makeConfig({ WAHA_URL: "http://127.0.0.1:3000" });
+    const calls: Array<{ url: string }> = [];
+    const impl = vi.fn(async (url: string): Promise<Response> => {
+      calls.push({ url });
+      return new Response(Buffer.from("ok"));
+    }) as unknown as typeof fetch;
+    const client = new WahaClient(cfg, { fetchImpl: impl });
+    const buf = await client.downloadMedia({ url: "/api/files?file=x.png" }, { maxBytes: 1024 });
+    expect(buf.toString()).toBe("ok");
+    expect(calls[0]?.url).toBe("http://127.0.0.1:3000/api/files?file=x.png");
+  });
+
   it("timeout estourado → erro (não fica pendurado)", async () => {
     const cfg = makeConfig();
     // Mock honra AbortSignal como o fetch real (AbortSignal.timeout aborta).
