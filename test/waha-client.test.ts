@@ -11,6 +11,7 @@ import {
   normalizeMessage,
   WahaAdapter,
   WahaClient,
+  isSameTrustedOrigin,
   WahaError,
   WEBHOOK_PATH,
 } from "../src/waha-client.js";
@@ -545,6 +546,91 @@ describe("WahaClient.downloadMedia (A2)", () => {
     expect(calls[0]?.url).toBe("http://127.0.0.1:3000/api/files?file=x.png");
   });
 
+  it("guard: localhost (media) vs 127.0.0.1 (baseUrl) → aceito, url reescrita para o host da baseUrl", async () => {
+    const cfg = makeConfig({ WAHA_URL: "http://127.0.0.1:3000" });
+    const calls: Array<{ url: string }> = [];
+    const impl = vi.fn(async (url: string): Promise<Response> => {
+      calls.push({ url });
+      return new Response(Buffer.from("ok"));
+    }) as unknown as typeof fetch;
+    const client = new WahaClient(cfg, { fetchImpl: impl });
+    const buf = await client.downloadMedia(
+      { url: "http://localhost:3000/api/files?file=x.png" },
+      { maxBytes: 1024 },
+    );
+    expect(buf.toString()).toBe("ok");
+    expect(calls[0]?.url).toBe("http://127.0.0.1:3000/api/files?file=x.png");
+  });
+
+  it("guard: 127.0.0.1 (media) vs localhost (baseUrl) → aceito", async () => {
+    const cfg = makeConfig({ WAHA_URL: "http://localhost:3000" });
+    const calls: Array<{ url: string }> = [];
+    const impl = vi.fn(async (url: string): Promise<Response> => {
+      calls.push({ url });
+      return new Response(Buffer.from("ok"));
+    }) as unknown as typeof fetch;
+    const client = new WahaClient(cfg, { fetchImpl: impl });
+    const buf = await client.downloadMedia(
+      { url: "http://127.0.0.1:3000/api/files?file=x.png" },
+      { maxBytes: 1024 },
+    );
+    expect(buf.toString()).toBe("ok");
+    expect(calls[0]?.url).toBe("http://localhost:3000/api/files?file=x.png");
+  });
+
+  it("guard: [::1] equivalente a loopback → aceito", async () => {
+    const cfg = makeConfig({ WAHA_URL: "http://127.0.0.1:3000" });
+    const impl = vi.fn(async (): Promise<Response> => new Response(Buffer.from("ok"))) as unknown as typeof fetch;
+    const client = new WahaClient(cfg, { fetchImpl: impl });
+    const buf = await client.downloadMedia(
+      { url: "http://[::1]:3000/api/files?file=x.png" },
+      { maxBytes: 1024 },
+    );
+    expect(buf.toString()).toBe("ok");
+  });
+
+  it("guard: porta diferente → recusado (WahaError)", async () => {
+    const cfg = makeConfig({ WAHA_URL: "http://127.0.0.1:3000" });
+    const impl = vi.fn(async (): Promise<Response> => new Response(Buffer.from("no"))) as unknown as typeof fetch;
+    const client = new WahaClient(cfg, { fetchImpl: impl });
+    await expect(
+      client.downloadMedia({ url: "http://localhost:8080/api/files?file=x.png" }, { maxBytes: 1024 }),
+    ).rejects.toThrow(/origin estranho/);
+  });
+
+  it("guard: esquema diferente (https vs http) → recusado (WahaError)", async () => {
+    const cfg = makeConfig({ WAHA_URL: "http://127.0.0.1:3000" });
+    const impl = vi.fn(async (): Promise<Response> => new Response(Buffer.from("no"))) as unknown as typeof fetch;
+    const client = new WahaClient(cfg, { fetchImpl: impl });
+    await expect(
+      client.downloadMedia({ url: "https://127.0.0.1:3000/api/files?file=x.png" }, { maxBytes: 1024 }),
+    ).rejects.toThrow(/origin estranho/);
+  });
+
+  it("guard: hostname não-loopback diferente → recusado (WahaError)", async () => {
+    const cfg = makeConfig({ WAHA_URL: "http://127.0.0.1:3000" });
+    const impl = vi.fn(async (): Promise<Response> => new Response(Buffer.from("no"))) as unknown as typeof fetch;
+    const client = new WahaClient(cfg, { fetchImpl: impl });
+    await expect(
+      client.downloadMedia({ url: "http://waha.local:3000/api/files?file=x.png" }, { maxBytes: 1024 }),
+    ).rejects.toThrow(/origin estranho/);
+  });
+
+  it("isSameTrustedOrigin (helper puro): equivalências e recusas", () => {
+    // equivalentes-loopback
+    expect(isSameTrustedOrigin("http://localhost:3000/a", "http://127.0.0.1:3000/b")).toBe(true);
+    expect(isSameTrustedOrigin("http://127.0.0.1:3000/a", "http://localhost:3000/b")).toBe(true);
+    expect(isSameTrustedOrigin("http://[::1]:3000/a", "http://127.0.0.1:3000/b")).toBe(true);
+    expect(isSameTrustedOrigin("http://localhost:3000/a", "http://localhost:3000/b")).toBe(true);
+    // idênticos não-loopback
+    expect(isSameTrustedOrigin("http://waha.local:3000/a", "http://waha.local:3000/b")).toBe(true);
+    // recusas
+    expect(isSameTrustedOrigin("http://evil.com/a", "http://127.0.0.1:3000/b")).toBe(false);
+    expect(isSameTrustedOrigin("http://localhost:8080/a", "http://127.0.0.1:3000/b")).toBe(false);
+    expect(isSameTrustedOrigin("https://127.0.0.1:3000/a", "http://127.0.0.1:3000/b")).toBe(false);
+    expect(isSameTrustedOrigin("http://waha.local:3000/a", "http://127.0.0.1:3000/b")).toBe(false);
+    expect(isSameTrustedOrigin("nao-uma-url", "http://127.0.0.1:3000/b")).toBe(false);
+  });
   it("timeout estourado → erro (não fica pendurado)", async () => {
     const cfg = makeConfig();
     // Mock honra AbortSignal como o fetch real (AbortSignal.timeout aborta).

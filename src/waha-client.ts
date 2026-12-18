@@ -30,6 +30,37 @@ export class MediaTooLargeError extends Error {
   }
 }
 
+/**
+ * Guard anti-SSRF: compara dois origins com tolerância de loopback.
+ * Aceita quando MESMO esquema + MESMA porta + hosts equivalentes, onde
+ * equivalência = ambos resolvem para LOOPBACK (`localhost`, `127.0.0.1`,
+ * `[::1]`/`::1`) OU idênticos. Qualquer outra combinação (origin estranho,
+ * porta/esquema diferente, hostname não-loopback divergente) → false.
+ * A WAHA devolve url absoluta com host diferente do configurado em
+ * ambientes onde `WAHA_URL` usa IP (ex.: mídia em `http://localhost:3000`
+ * vs `WAHA_URL=http://127.0.0.1:3000`) — mesmo servidor, origins equivalentes.
+ */
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return LOOPBACK_HOSTS.has(h) || /^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/.test(h);
+}
+
+export function isSameTrustedOrigin(urlA: string, urlB: string): boolean {
+  let a: URL;
+  let b: URL;
+  try {
+    a = new URL(urlA);
+    b = new URL(urlB);
+  } catch {
+    return false;
+  }
+  if (a.protocol !== b.protocol || a.port !== b.port) return false;
+  if (a.host === b.host) return true;
+  return isLoopbackHost(a.hostname) && isLoopbackHost(b.hostname);
+}
+
 export class WahaError extends Error {
   constructor(message: string, readonly status?: number) {
     super(message);
@@ -334,8 +365,13 @@ export class WahaClient {
    */
   /**
    * resolveMediaUrl: URL relativa → resolvida contra baseUrl; absoluta →
-   * aceita SOMENTE se o origin bate com o da WAHA (defesa contra payload
-   * manipulado roubar o X-Api-Key). Divergente → WahaError com o motivo.
+   * aceita SOMENTE se o origin for confiável (defesa contra payload
+   * manipulado roubar o X-Api-Key): MESMO esquema + MESMA porta + hosts
+   * equivalentes, onde equivalência = ambos LOOPBACK (`localhost`,
+   * `127.0.0.1`, `[::1]`/`::1`) OU idênticos (ver `isSameTrustedOrigin`).
+   * Quando o host da mídia difere mas é loopback equivalente, a url é
+   * REESCRITA com o host da baseUrl (mais determinístico). Qualquer outra
+   * divergência → WahaError com o motivo.
    */
   private resolveMediaUrl(raw: string): string {
     let parsed: URL;
@@ -344,11 +380,15 @@ export class WahaClient {
     } catch {
       throw new WahaError(`URL de mídia inválida no payload: ${raw.slice(0, 120)}`);
     }
-    const baseOrigin = new URL(this.baseUrl).origin;
-    if (parsed.origin !== baseOrigin) {
+    const base = new URL(this.baseUrl);
+    if (!isSameTrustedOrigin(parsed.toString(), base.toString())) {
       throw new WahaError(
-        `URL de mídia com origin estranho (${parsed.origin} ≠ ${baseOrigin}) — recusada para não vazar a API key`,
+        `URL de mídia com origin estranho (${parsed.origin} ≠ ${base.origin}) — recusada para não vazar a API key`,
       );
+    }
+    // Host da mídia difere mas é loopback equivalente → usa o host da baseUrl.
+    if (parsed.host !== base.host && isLoopbackHost(parsed.hostname) && isLoopbackHost(base.hostname)) {
+      parsed.host = base.host;
     }
     return parsed.toString();
   }
