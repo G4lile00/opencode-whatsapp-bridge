@@ -66,6 +66,17 @@ export class BridgeStore {
         kind TEXT NOT NULL,
         name TEXT
       );
+      CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        direction TEXT NOT NULL,
+        sender TEXT,
+        chat TEXT NOT NULL,
+        text TEXT,
+        session_id TEXT,
+        media_metadata TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages (timestamp);
     `);
     // Seed (ciclo 2): banco novo (owners vazia) herda OWNER_JIDS da env.
     // Backward compat: option opcional; banco existente nunca é re-semeado.
@@ -255,4 +266,93 @@ export class BridgeStore {
       globMatches(rule.pattern, text),
     );
   }
+
+  // ---- log de mensagens (rag-historico, W5) ----
+
+  private rowToMessage(row: MessageDbRow): MessageLogRow {
+    return {
+      id: row.id,
+      timestamp: row.timestamp,
+      direction: row.direction as MessageDirection,
+      ...(row.sender !== null ? { sender: row.sender } : {}),
+      chat: row.chat,
+      text: row.text ?? "",
+      ...(row.session_id !== null ? { sessionId: row.session_id } : {}),
+      ...(row.media_metadata !== null ? { mediaMetadata: JSON.parse(row.media_metadata) } : {}),
+    };
+  }
+
+  /**
+   * Grava UMA mensagem (inbound ou outbound) no log. Nunca lança para o
+   * chamador do fluxo: erro de validação/insert é problema do log, não do
+   * ciclo prompt→resposta — quem chama decide logar o warn.
+   */
+  logMessage(entry: MessageLogEntry): MessageLogRow {
+    const timestamp = entry.timestamp ?? Date.now();
+    const media = entry.mediaMetadata === undefined ? null : JSON.stringify(entry.mediaMetadata);
+    const info = this.db
+      .prepare(
+        `INSERT INTO messages (timestamp, direction, sender, chat, text, session_id, media_metadata)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        timestamp,
+        entry.direction,
+        entry.sender ?? null,
+        entry.chat,
+        entry.text.slice(0, MAX_MESSAGE_LOG_TEXT),
+        entry.sessionId ?? null,
+        media,
+      );
+    return {
+      id: Number(info.lastInsertRowid),
+      timestamp,
+      direction: entry.direction,
+      ...(entry.sender !== undefined ? { sender: entry.sender } : {}),
+      chat: entry.chat,
+      text: entry.text,
+      ...(entry.sessionId !== undefined ? { sessionId: entry.sessionId } : {}),
+      ...(entry.mediaMetadata !== undefined ? { mediaMetadata: entry.mediaMetadata } : {}),
+    };
+  }
+
+  /** Log mais recente primeiro (diagnóstico/testes; sem paginação por enquanto). */
+  listMessages(limit: number = 50): MessageLogRow[] {
+    const rows = this.db
+      .prepare(
+        "SELECT id, timestamp, direction, sender, chat, text, session_id, media_metadata FROM messages ORDER BY id DESC LIMIT ?",
+      )
+      .all(limit) as MessageDbRow[];
+    return rows.map((r) => this.rowToMessage(r));
+  }
 }
+
+// ---- log de mensagens (rag-historico, W5) ----
+
+export type MessageDirection = "inbound" | "outbound";
+
+export type MessageLogEntry = {
+  direction: MessageDirection;
+  chat: string;
+  text: string;
+  timestamp?: number;
+  sender?: string;
+  sessionId?: string;
+  /** Objeto livre serializado em JSON na coluna media_metadata. */
+  mediaMetadata?: unknown;
+};
+
+export type MessageLogRow = MessageLogEntry & { id: number; timestamp: number };
+
+type MessageDbRow = {
+  id: number;
+  timestamp: number;
+  direction: string;
+  sender: string | null;
+  chat: string;
+  text: string | null;
+  session_id: string | null;
+  media_metadata: string | null;
+};
+
+export const MAX_MESSAGE_LOG_TEXT = 64 * 1024;

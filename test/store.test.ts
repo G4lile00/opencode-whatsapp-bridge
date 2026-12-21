@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { BridgeStore, globMatches } from "../src/store.js";
+import { BridgeStore, globMatches, MAX_MESSAGE_LOG_TEXT } from "../src/store.js";
 
 describe("globMatches", () => {
   it('"git status*" casa "git status" e "git status -s", não "git commit"', () => {
@@ -191,5 +191,73 @@ describe("BridgeStore deleteSession (/reload)", () => {
     } finally {
       store.close();
     }
+  });
+});
+
+// ---- log de mensagens (rag-historico, W5) ----
+describe("BridgeStore.logMessage / listMessages", () => {
+  it("grava e lê mensagem inbound com session_id e media_metadata JSON", () => {
+    const store = new BridgeStore(path.join(mkdtempSync(path.join(tmpdir(), "wa-store-log-")), "b.sqlite3"));
+    const row = store.logMessage({
+      direction: "inbound",
+      chat: "1203630@g.us",
+      sender: "5599@s.whatsapp.net",
+      text: "oi bot",
+      timestamp: 1700000000000,
+      sessionId: "ses_abc",
+      mediaMetadata: { mimetype: "image/jpeg", size: 1024 },
+    });
+    expect(row.id).toBeGreaterThan(0);
+    const list = store.listMessages();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({
+      id: row.id,
+      timestamp: 1700000000000,
+      direction: "inbound",
+      sender: "5599@s.whatsapp.net",
+      chat: "1203630@g.us",
+      text: "oi bot",
+      sessionId: "ses_abc",
+      mediaMetadata: { mimetype: "image/jpeg", size: 1024 },
+    });
+    store.close();
+  });
+
+  it("grava outbound sem sender/session/media (campos nulos) e ordena por id desc", () => {
+    const store = new BridgeStore(path.join(mkdtempSync(path.join(tmpdir(), "wa-store-log-")), "b.sqlite3"));
+    store.logMessage({ direction: "inbound", chat: "c1", text: "a" });
+    store.logMessage({ direction: "outbound", chat: "c1", text: "b", sessionId: "ses_1" });
+    const list = store.listMessages();
+    expect(list.map((m) => m.direction)).toEqual(["outbound", "inbound"]);
+    expect(list[0]).toMatchObject({ text: "b", sessionId: "ses_1" });
+    expect(list[1]).not.toHaveProperty("sender");
+    expect(list[1]).not.toHaveProperty("mediaMetadata");
+    store.close();
+  });
+
+  it("timestamp default é agora e texto gigante é truncado", () => {
+    const store = new BridgeStore(path.join(mkdtempSync(path.join(tmpdir(), "wa-store-log-")), "b.sqlite3"));
+    const before = Date.now();
+    const row = store.logMessage({
+      direction: "inbound",
+      chat: "c",
+      text: "x".repeat(MAX_MESSAGE_LOG_TEXT + 10),
+    });
+    expect(row.timestamp).toBeGreaterThanOrEqual(before);
+    expect(store.listMessages()[0]!.text.length).toBe(MAX_MESSAGE_LOG_TEXT);
+    store.close();
+  });
+
+  it("tabela sobrevive a reabertura do banco (CREATE IF NOT EXISTS)", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "store-log-"));
+    const dbPath = path.join(dir, "b.sqlite3");
+    const a = new BridgeStore(dbPath);
+    a.logMessage({ direction: "outbound", chat: "c", text: "persistido" });
+    a.close();
+    const b = new BridgeStore(dbPath);
+    expect(b.listMessages()).toHaveLength(1);
+    expect(b.listMessages()[0]!.text).toBe("persistido");
+    b.close();
+    rmSync(dir, { recursive: true, force: true });
   });
 });
