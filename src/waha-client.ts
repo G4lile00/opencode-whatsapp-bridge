@@ -182,6 +182,124 @@ export function normalizeMedia(
 }
 
 /**
+ * Formas de mensagem Baileys relevantes para extrair texto/mídia do quoted
+ * (feat/quoted-context-reply). Chaves cobrem os tipos comuns; tipo
+ * desconhecido → text vazio (o bridge decide o fallback).
+ */
+type BaileysQuotedMessage = {
+  conversation?: unknown;
+  extendedTextMessage?: { text?: unknown };
+  imageMessage?: { caption?: unknown; mimetype?: unknown };
+  videoMessage?: { caption?: unknown; mimetype?: unknown };
+  documentMessage?: { caption?: unknown; title?: unknown; filename?: unknown; mimetype?: unknown };
+  audioMessage?: { mimetype?: unknown };
+  pttMessage?: { mimetype?: unknown };
+  stickerMessage?: { mimetype?: unknown };
+};
+
+/** Contexto de reply no payload (NOWEB/Baileys): _data.contextInfo + fallbacks. */
+type WahaQuotedContext = {
+  participant?: unknown;
+  quotedMessage?: Record<string, unknown> | null;
+};
+
+/** true quando o objeto de mensagem Baileys traz algum conteúdo conhecido. */
+function hasAnyQuotedKey(m: Record<string, unknown>): boolean {
+  return Object.keys(m).some((k) => k !== "");
+}
+
+/** Extrai {text, hasMedia, mediaMimetype} de uma mensagem citada Baileys. */
+function quotedTextOf(raw: Record<string, unknown>): {
+  text: string;
+  hasMedia: boolean;
+  mediaMimetype?: string;
+} {
+  const m = raw as BaileysQuotedMessage;
+  const textOf = (v: unknown): string => (typeof v === "string" ? v : "");
+  const mimetypeOf = (v: unknown): string | undefined =>
+    typeof v === "string" && v !== "" ? v : undefined;
+
+  let text = textOf(m.conversation);
+  let hasMedia = false;
+  let mediaMimetype: string | undefined;
+
+  const ext = m.extendedTextMessage;
+  if (text === "" && ext && typeof ext === "object") text = textOf(ext.text);
+
+  const img = m.imageMessage;
+  if (img && typeof img === "object") {
+    hasMedia = true;
+    mediaMimetype = mimetypeOf(img.mimetype) ?? mediaMimetype;
+    text = text || textOf(img.caption);
+  }
+  const vid = m.videoMessage;
+  if (vid && typeof vid === "object") {
+    hasMedia = true;
+    mediaMimetype = mimetypeOf(vid.mimetype) ?? mediaMimetype;
+    text = text || textOf(vid.caption);
+  }
+  const doc = m.documentMessage;
+  if (doc && typeof doc === "object") {
+    hasMedia = true;
+    mediaMimetype = mimetypeOf(doc.mimetype) ?? mediaMimetype;
+    text = text || textOf(doc.caption) || textOf(doc.title) || textOf(doc.filename);
+  }
+  for (const audio of [m.audioMessage, m.pttMessage, m.stickerMessage]) {
+    if (audio && typeof audio === "object") {
+      hasMedia = true;
+      mediaMimetype = mimetypeOf((audio as { mimetype?: unknown }).mimetype) ?? mediaMimetype;
+    }
+  }
+
+  // Texto citado com whitespace-only conta como vazio (fallback do bridge).
+  text = text.trim();
+  return { text, hasMedia, ...(mediaMimetype !== undefined ? { mediaMimetype } : {}) };
+}
+
+/**
+ * Normaliza o contexto de reply (feat/quoted-context-reply) para o campo
+ * opcional `quoted` de InboundMessage. Fontes aceitas (em ordem):
+ * `_data.contextInfo.quotedMessage` (NOWEB/Baileys real), `payload.context`
+ * e `payload.quotedMsg` (outras versões/engines). Sem contexto citado, sem
+ * quotedMessage utilizável ou objeto vazio → undefined (campo ausente).
+ */
+export function normalizeQuoted(payload: Record<string, unknown>): InboundMessage["quoted"] {
+  const candidates: Array<unknown> = [
+    (payload as { _data?: { contextInfo?: unknown } })._data?.contextInfo,
+    (payload as { contextInfo?: unknown }).contextInfo,
+    (payload as { context?: unknown }).context,
+  ];
+  for (const c of candidates) {
+    if (typeof c !== "object" || c === null) continue;
+    const ctx = c as WahaQuotedContext;
+    const qm = ctx.quotedMessage;
+    if (typeof qm !== "object" || qm === null || !hasAnyQuotedKey(qm)) continue;
+    const { text, hasMedia, mediaMimetype } = quotedTextOf(qm);
+    const senderJid = typeof ctx.participant === "string" && ctx.participant !== "" ? ctx.participant : undefined;
+    return {
+      ...(senderJid !== undefined ? { senderJid } : {}),
+      text,
+      hasMedia,
+      ...(mediaMimetype !== undefined ? { mediaMimetype } : {}),
+    };
+  }
+  // Fallback: quotedMsg direto no payload (mensagem citada sem contextInfo).
+  const qm = (payload as { quotedMsg?: unknown }).quotedMsg;
+  if (typeof qm === "object" && qm !== null && hasAnyQuotedKey(qm as Record<string, unknown>)) {
+    const { text, hasMedia, mediaMimetype } = quotedTextOf(qm as Record<string, unknown>);
+    const part = (payload as { quotedParticipant?: unknown }).quotedParticipant;
+    const senderJid = typeof part === "string" && part !== "" ? part : undefined;
+    return {
+      ...(senderJid !== undefined ? { senderJid } : {}),
+      text,
+      hasMedia,
+      ...(mediaMimetype !== undefined ? { mediaMimetype } : {}),
+    };
+  }
+  return undefined;
+}
+
+/**
  * Normaliza o payload de mensagem do WAHA (NOWEB/spike A2) para InboundMessage.
  * Aceita envelope {event, payload} ou o WAMessage cru. NÃO filtra fromMe nem
  * grupo — isso é do bridge (contrato: assinar message.any e filtrar lá).
@@ -210,6 +328,7 @@ export function normalizeMessage(raw: unknown): InboundMessage | null {
   const media = normalizeMedia(payload);
   // Caption vira o texto; sem caption → rótulo default com mimetype.
   const text = rawText !== "" ? rawText : media ? `${defaultMediaLabel(media.mimetype)} (${media.mimetype})` : "";
+  const quoted = normalizeQuoted(payload);
   return {
     id: typeof payload.id === "string" ? payload.id : "",
     chatJid: payload.from,
@@ -218,6 +337,7 @@ export function normalizeMessage(raw: unknown): InboundMessage | null {
     text,
     timestamp,
     ...(media !== undefined ? { media } : {}),
+    ...(quoted !== undefined ? { quoted } : {}),
   };
 }
 
