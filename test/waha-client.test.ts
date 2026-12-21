@@ -16,6 +16,7 @@ import {
   WEBHOOK_PATH,
 } from "../src/waha-client.js";
 import type { InboundMessage } from "../src/types.js";
+import { normalizeQuoted } from "../src/waha-client.js";
 
 function makeConfig(overrides: Record<string, string> = {}) {
   return loadConfig({
@@ -642,4 +643,159 @@ describe("WahaClient.downloadMedia (A2)", () => {
     const client = new WahaClient(cfg, { fetchImpl: slow });
     await expect(client.downloadMedia({ file: "x" }, { maxBytes: 10, timeoutMs: 20 })).rejects.toThrow();
   }, 5000);
+});
+
+describe("normalizeQuoted / quoted em normalizeMessage (feat/quoted-context-reply)", () => {
+  const base = { id: "Q1", from: "1203630@g.us", participant: "551188888888@s.whatsapp.net", body: "pergunta", timestamp: 1797564318 };
+
+  it("reply de texto: extrai extendedTextMessage.text e participant", () => {
+    const msg = normalizeMessage({
+      event: "message.any",
+      payload: {
+        ...base,
+        _data: {
+          contextInfo: {
+            participant: "551177777777@s.whatsapp.net",
+            quotedMessage: { extendedTextMessage: { text: "qual o saldo?" } },
+          },
+        },
+      },
+    });
+    expect(msg?.quoted).toEqual({
+      senderJid: "551177777777@s.whatsapp.net",
+      text: "qual o saldo?",
+      hasMedia: false,
+    });
+  });
+
+  it("reply de texto simples (conversation)", () => {
+    const msg = normalizeMessage({
+      payload: {
+        ...base,
+        _data: {
+          contextInfo: {
+            participant: "551177777777@s.whatsapp.net",
+            quotedMessage: { conversation: "bom dia" },
+          },
+        },
+      },
+    });
+    expect(msg?.quoted).toEqual({
+      senderJid: "551177777777@s.whatsapp.net",
+      text: "bom dia",
+      hasMedia: false,
+    });
+  });
+
+  it("reply de imagem com caption: texto + hasMedia + mimetype", () => {
+    const msg = normalizeMessage({
+      payload: {
+        ...base,
+        _data: {
+          contextInfo: {
+            participant: "551177777777@s.whatsapp.net",
+            quotedMessage: {
+              imageMessage: { caption: "olha o gráfico", mimetype: "image/jpeg" },
+            },
+          },
+        },
+      },
+    });
+    expect(msg?.quoted).toEqual({
+      senderJid: "551177777777@s.whatsapp.net",
+      text: "olha o gráfico",
+      hasMedia: true,
+      mediaMimetype: "image/jpeg",
+    });
+  });
+
+  it("reply de áudio: sem texto mas hasMedia true com mimetype", () => {
+    const msg = normalizeMessage({
+      payload: {
+        ...base,
+        _data: {
+          contextInfo: {
+            participant: "551177777777@s.whatsapp.net",
+            quotedMessage: { audioMessage: { mimetype: "audio/ogg; codecs=opus" } },
+          },
+        },
+      },
+    });
+    expect(msg?.quoted).toEqual({
+      senderJid: "551177777777@s.whatsapp.net",
+      text: "",
+      hasMedia: true,
+      mediaMimetype: "audio/ogg; codecs=opus",
+    });
+  });
+
+  it("reply de documento: caption → title → filename", () => {
+    const msg = normalizeMessage({
+      payload: {
+        ...base,
+        _data: {
+          contextInfo: {
+            participant: "551177777777@s.whatsapp.net",
+            quotedMessage: {
+              documentMessage: { title: "relatorio.pdf", mimetype: "application/pdf" },
+            },
+          },
+        },
+      },
+    });
+    expect(msg?.quoted).toMatchObject({ text: "relatorio.pdf", hasMedia: true, mediaMimetype: "application/pdf" });
+  });
+
+  it("quoted de tipo desconhecido: quoted presente com texto vazio", () => {
+    const msg = normalizeMessage({
+      payload: {
+        ...base,
+        _data: {
+          contextInfo: {
+            participant: "551177777777@s.whatsapp.net",
+            quotedMessage: { locationMessage: { degreesLatitude: -23.5 } },
+          },
+        },
+      },
+    });
+    expect(msg?.quoted).toEqual({
+      senderJid: "551177777777@s.whatsapp.net",
+      text: "",
+      hasMedia: false,
+    });
+  });
+
+  it("mensagem sem quote → campo quoted ausente", () => {
+    const msg = normalizeMessage({ payload: { ...base } });
+    expect(msg).not.toHaveProperty("quoted");
+  });
+
+  it("contextInfo sem quotedMessage → campo quoted ausente", () => {
+    const msg = normalizeMessage({
+      payload: { ...base, _data: { contextInfo: { participant: "551177777777@s.whatsapp.net" } } },
+    });
+    expect(msg).not.toHaveProperty("quoted");
+  });
+
+  it("fallback payload.context (outras versões)", () => {
+    const msg = normalizeMessage({
+      payload: {
+        ...base,
+        context: {
+          participant: "551166666666@lid",
+          quotedMessage: { conversation: "via context" },
+        },
+      },
+    });
+    expect(msg?.quoted).toEqual({
+      senderJid: "551166666666@lid",
+      text: "via context",
+      hasMedia: false,
+    });
+  });
+
+  it("normalizeQuoted direto: sem contexto → undefined", () => {
+    expect(normalizeQuoted({ id: "x", from: "1@g.us" })).toBeUndefined();
+    expect(normalizeQuoted({ _data: { contextInfo: { quotedMessage: {} } } })).toBeUndefined();
+  });
 });

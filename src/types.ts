@@ -20,6 +20,14 @@ export type InboundMessage = {
    * conteúdo do prompt e segue as mesmas regras de dono/chat.
    */
   media?: { mimetype: string; filename?: string; size?: number; url?: string };
+  /**
+   * Contexto de reply (quoted, feat/quoted-context-reply). Presente quando a
+   * mensagem é uma RESPOSTA a outra mensagem do WhatsApp. `text` é o texto
+   * extraído do quoted (vazio se indisponível); `hasMedia` + `mediaMimetype`
+   * sinalizam mídia citada — a mídia citada NUNCA é baixada (fora de escopo),
+   * vai ao prompt só como indicação textual. NUNCA influencia permissões.
+   */
+  quoted?: { senderJid?: string; text: string; hasMedia: boolean; mediaMimetype?: string };
 };
 
 export type OutboundMessage = {
