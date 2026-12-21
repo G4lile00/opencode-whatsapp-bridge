@@ -23,6 +23,7 @@ import { loadConfig } from "./config.js";
 import { SentIds } from "./sent-ids.js";
 import { BridgeStore } from "./store.js";
 import { HistoryPusher, MessageLogger } from "./message-log.js";
+import { loadPatterns } from "./mask.js";
 import type { PermissionDecision, PermissionEvent } from "./types.js";
 import { GroupPermissionHandler } from "./permissions.js";
 import { WahaAdapter, WahaClient } from "./waha-client.js";
@@ -741,7 +742,12 @@ export async function main(opts: {
   // Log de mensagens (rag-historico, W5/W6): SQLite sempre; push ao history
   // só com HISTORY_URL configurado (vazio = desativado, default seguro).
   const historyPusher = new HistoryPusher({ url: config.historyUrl, logger });
-  const messageLog = new MessageLogger(store, historyPusher, logger);
+  // Masking categorizado antes de gravar/push. Paridade de config com o
+  // opencode-history: HISTORY_MASK_PATTERNS (mesma env var) aponta para um
+  // arquivo JSON que substitui os padrões embutidos.
+  const resolved = loadPatterns(process.env.HISTORY_MASK_PATTERNS ?? "patterns.json");
+  if (resolved.warning !== undefined) logger.warn(resolved.warning);
+  const messageLog = new MessageLogger(store, historyPusher, logger, resolved.patterns);
   if (config.historyUrl === "") {
     logger.info("history push desativado (HISTORY_URL vazio) — log só no SQLite");
   }
