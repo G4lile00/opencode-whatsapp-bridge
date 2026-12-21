@@ -28,7 +28,7 @@ const MAX_QUEUE = 5_000;
 
 export class HistoryPusher {
   private readonly queue: HistoryPayload[] = [];
-  private flushing?: Promise<void>;
+  private flushing: Promise<void> | undefined;
 
   constructor(
     private readonly opts: {
@@ -138,7 +138,7 @@ export class MessageLogger {
       text: msg.text,
       timestamp: msg.timestamp,
       sender: msg.senderJid,
-      sessionId,
+      ...(sessionId !== undefined ? { sessionId } : {}),
       mediaMetadata: mediaMetadataOf(msg),
     });
   }
@@ -148,8 +148,8 @@ export class MessageLogger {
       direction: "outbound",
       chat: entry.chatJid,
       text: entry.text,
-      sessionId: entry.sessionId,
-      mediaMetadata: entry.mediaMetadata,
+      ...(entry.sessionId !== undefined ? { sessionId: entry.sessionId } : {}),
+      ...(entry.mediaMetadata !== undefined ? { mediaMetadata: entry.mediaMetadata } : {}),
     });
   }
 

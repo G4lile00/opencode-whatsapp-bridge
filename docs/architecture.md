@@ -23,7 +23,8 @@ Componentes principais em `src/`:
 | `waha-client.ts` | Cliente HTTP da WAHA; resolução do grupo alvo por nome (`resolveGroupJid`, via `GET /api/{session}/chats?limit=100`); `listChats()`. |
 | `bridge.ts` | Orquestração: mensagens recebidas → classificação → prompt/permissão → resposta. |
 | `permissions.ts` | Fluxo ask/SIM/NÃO/SEMPRE + timeout fail-closed; regras SEMPRE do store. |
-| `store.ts` | SQLite: regras SEMPRE, donos, chats, sessões. |
+| `store.ts` | SQLite: regras SEMPRE, donos, chats, sessões, **log `messages`** (rag-historico W5). |
+| `message-log.ts` | Log de mensagens + push resiliente ao history (rag-historico W5/W6). Falha de store/push NUNCA derruba o fluxo do WhatsApp. |
 | `sent-ids.ts` | Anti-eco por id de mensagem (`classifyFromMe` — fonte única). |
 | `commands.ts` | Comandos `/` no WhatsApp (só dono). |
 | `cli.ts` | `wa-bridge login \| status \| permissions`. |
@@ -51,6 +52,7 @@ RATE_LIMIT_PER_MIN=10
 LOG_LEVEL=info
 BRIDGE_WEBHOOK_TOKEN=    # vazio = webhook sem validação; com valor, exige X-Bridge-Token
 QR_LIVE_PORT=8933
+HISTORY_URL=             # base do serviço opencode-history (ex.: http://127.0.0.1:8790); vazio = push DESATIVADO (default)
 ```
 
 Config inválida (API key vazia, `PERMISSION_MODE` inválida, `ask` sem `OWNER_JIDS`, `GROUP_JID` malformado, grupo sem nome e sem JID) → erro claro no startup.
@@ -148,6 +150,15 @@ Cleanup: os arquivos `-pcm.wav`/`-pcm.txt` seguem o padrão `media-<uuid>…`
 e o guard `MEDIA_BASENAME` os aceita — apagados junto com o anexo.
 Envs: `WHISPER_ENABLED` (0), `WHISPER_BIN`, `WHISPER_MODEL`,
 `WHISPER_TIMEOUT_MS` (120000), `WHISPER_LANGUAGE` (pt).
+
+## Log de mensagens (rag-historico, W5/W6)
+
+Tabela `messages` no store (SQLite): `id, timestamp, direction (inbound|outbound), sender, chat, text (truncado a 64 KB), session_id, media_metadata (JSON)`.
+
+- **Inbound** logado no `handleMessage` DEPOIS do dedupe (não duplica a entrega dupla `message`+`message.any` do WAHA) e DEPOIS do anti-eco (eco do bot não vira inbound) e ANTES dos filtros de chat/dono (TODO inbound real entra no log). `session_id` é o mapeamento atual do chat — no 1º prompt ainda não existe sessão (criada na fila), então pode ir sem `session_id`.
+- **Outbound** logado no `sendTo` — PONTO ÚNICO de saída do bridge (respostas, perguntas de permissão, comandos, fallbacks); o caminho prompt→resposta passa o `session_id` explícito.
+- `media_metadata` (inbound): `{mimetype, filename?, size?}` + `{quotedMedia, quotedMimetype?}` quando é reply a mídia.
+- **Push ao history** (`POST {HISTORY_URL}/messages`, payload `{source:"whatsapp", timestamp, session_id?, sender?, chat, text, media_metadata?}`): fila em memória (5000, drop-oldest), POST sequencial com timeout 5 s; history fora do ar = warn + mensagem retida para retry automático (próxima mensagem/final flush no stop). `HISTORY_URL` vazio (default) = push desativado; log no SQLite continua.
 
 ## Regras de grupo
 

@@ -26,6 +26,7 @@ import {
   type MediaAttachment,
 } from "./media.js";
 import { MediaTooLargeError } from "./waha-client.js";
+import type { MessageLogger } from "./message-log.js";
 
 // ---- Contratos de injeção (implementados por outros módulos) ----
 
@@ -243,9 +244,15 @@ export function startBridge(deps: {
    *  sendMessage (resposta, pergunta de permissão, avisos). Ausente = sem
    *  anti-eco por id (classificação cai no fallback chatJid==self-chat). */
   sentIds?: SentIds;
+  /**
+   * Log de mensagens (rag-historico, W5/W6): grava TODA inbound/outbound no
+   * store (tabela messages) e empurra ao history (HISTORY_URL). Ausente =
+   * comportamento anterior (sem log) — nunca acopla o bridge ao serviço.
+   */
+  messageLog?: MessageLogger;
   logger?: Logger;
 }): BridgeHandle {
-  const { config, store, adapter, opencode, permissions, commands, sentIds, logger } = deps;
+  const { config, store, adapter, opencode, permissions, commands, sentIds, messageLog, logger } = deps;
   const media = deps.media;
   const groupJid = config.groupJid;
   const ownerJids = config.ownerJids;
@@ -290,13 +297,20 @@ export function startBridge(deps: {
    * retornados no cache de enviados (anti-eco por id, ciclo 2). Fake/adapter
    * antigo sem retorno → nada a gravar (fallback chatJid==self-chat).
    */
-  async function sendTo(chatJid: string, text: string): Promise<void> {
+  async function sendTo(
+    chatJid: string,
+    text: string,
+    opts: { sessionId?: string } = {},
+  ): Promise<void> {
     const result: SendResult | void = await adapter.sendMessage(chatJid, text);
     if (result && typeof result === "object") {
       for (const id of result.ids ?? (result.id !== undefined ? [result.id] : [])) {
         sentIds?.record(id);
       }
     }
+    // Log de outbound (W5/W6): PONTO ÚNICO de saída do bridge — toda resposta
+    // (prompt, pergunta de permissão, comando, fallback) passa aqui.
+    messageLog?.logOutbound({ chatJid, text, ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}) });
   }
 
   // Rate limit: janela fixa por minuto do relógio.
@@ -440,7 +454,7 @@ export function startBridge(deps: {
         if (reply) {
           // Anti-eco de resposta: volta ao chat DE ORIGEM (grupo, self-chat
           // ou chat registrado — ciclo 2).
-          return sendTo(chatJid, reply)
+          return sendTo(chatJid, reply, { sessionId: sessionID })
             .then(() => {
               logger?.info({ chatJid, bytes: reply.length }, "resposta enviada ao chat");
             })
@@ -515,6 +529,16 @@ export function startBridge(deps: {
     if (fromMeClass === "eco") {
       logger?.info({ chatJid: msg.chatJid, id: msg.id }, "mensagem descartada: eco (fromMe)");
       return;
+    }
+
+    // Log de inbound (W5/W6): depois do dedupe/eco (não duplica entrega dupla
+    // do WAHA nem loga eco do próprio bot), antes dos filtros de chat/dono —
+    // TODO inbound real entra no log. session_id é o mapeamento atual do chat
+    // (pode ser undefined antes do 1º prompt — o history aceita sem session).
+    try {
+      messageLog?.logInbound(msg, store.getSession(msg.chatJid)?.sessionId);
+    } catch (err) {
+      logger?.warn({ err, chatJid: msg.chatJid }, "falha no log de mensagem (não bloqueia o fluxo)");
     }
 
     // 2. Classificação do chat. Sem BOT_JID, multi-chat desligado: tudo que
