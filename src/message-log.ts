@@ -9,6 +9,7 @@
 // - HISTORY_URL vazio (default) = push desativado; o log no SQLite continua.
 import type { Logger } from "pino";
 
+import { DEFAULT_PATTERNS, compilePatterns, maskText, type CompiledPattern } from "./mask.js";
 import type { BridgeStore, MessageLogEntry } from "./store.js";
 import type { InboundMessage } from "./types.js";
 
@@ -129,6 +130,8 @@ export class MessageLogger {
     private readonly store: Pick<BridgeStore, "logMessage">,
     private readonly pusher: HistoryPusher,
     private readonly logger?: Logger,
+    /** Padrões compilados; default = lista embutida (idêntica ao history). */
+    private readonly patterns: CompiledPattern[] = compilePatterns(DEFAULT_PATTERNS),
   ) {}
 
   logInbound(msg: InboundMessage, sessionId?: string): void {
@@ -154,6 +157,10 @@ export class MessageLogger {
   }
 
   private write(entry: MessageLogEntry): void {
+    // Masking ÚNICO e ANTES de tudo: vale para o store (tabela messages) E o
+    // payload do push ao history. NÃO aplicamos no texto que vai ao PROMPT do
+    // opencode — o bridge passa msg.text cru diretamente (ver bridge.ts).
+    entry = { ...entry, text: maskText(entry.text, this.patterns) };
     let payload: HistoryPayload;
     try {
       const row = this.store.logMessage(entry);
