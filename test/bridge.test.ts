@@ -1137,3 +1137,91 @@ describe("reloadSession (startBridge — /reload)", () => {
     expect(oc.prompts).toHaveLength(0); // comando não vira prompt
   });
 });
+
+describe("startBridge — contexto de reply no prompt (feat/quoted-context-reply)", () => {
+  let tmpDir: string;
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "bridge-quoted-test-"));
+  });
+
+  function makeStore(): BridgeStore {
+    return new BridgeStore(join(tmpDir, "bridge.sqlite3"));
+  }
+
+  it("reply de texto: prompt ganha prefixo [Respondendo à mensagem de ...]", async () => {
+    const cfg = makeConfig();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store: makeStore(), adapter, opencode: oc.opencode });
+    feed(
+      msg({
+        text: "quem disse isso?",
+        quoted: { senderJid: "551177777777@s.whatsapp.net", text: "o mercado fechou", hasMedia: false },
+      }),
+    );
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]!.text).toContain(
+      '[Respondendo à mensagem de 551177777777@s.whatsapp.net: "o mercado fechou"]',
+    );
+    expect(oc.prompts[0]!.text).toContain("quem disse isso?");
+    oc.resolvePrompt("foi a Maria");
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+  });
+
+  it("reply com mídia citada: prefixo contém [a mensagem citada continha mídia: mimetype]", async () => {
+    const cfg = makeConfig();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store: makeStore(), adapter, opencode: oc.opencode });
+    feed(
+      msg({
+        text: "resume isso",
+        quoted: { senderJid: "551177777777@s.whatsapp.net", text: "", hasMedia: true, mediaMimetype: "application/pdf" },
+      }),
+    );
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]!.text).toContain(
+      "[Respondendo à mensagem de 551177777777@s.whatsapp.net: (mensagem citada indisponível ou sem texto)] [a mensagem citada continha mídia: application/pdf]",
+    );
+  });
+
+  it("sem quoted: prompt inalterado", async () => {
+    const cfg = makeConfig();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store: makeStore(), adapter, opencode: oc.opencode });
+    feed(msg({ text: "listar arquivos" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]!.text).toBe("listar arquivos");
+  });
+
+  it("reply SEM senderJid: quem é 'desconhecido'", async () => {
+    const cfg = makeConfig();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store: makeStore(), adapter, opencode: oc.opencode });
+    feed(msg({ text: "ok", quoted: { text: "hora?", hasMedia: false } }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]!.text).toContain('[Respondendo à mensagem de desconhecido: "hora?"]');
+  });
+
+  it("reply no caminho de MÍDIA recebida: prefixo vem ANTES do texto + addendum", async () => {
+    const cfg = makeConfig();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const media = makeMediaService();
+    startBridge({ config: cfg, store: makeStore(), adapter, opencode: oc.opencode, media, sentIds: new SentIds() });
+    feed(
+      mediaMsg({
+        quoted: { senderJid: "551166666666@s.whatsapp.net", text: "olha o gráfico", hasMedia: true, mediaMimetype: "image/png" },
+      }),
+    );
+    await flush();
+    expect(oc.prompts).toHaveLength(1);
+    const text = oc.prompts[0]!.text;
+    expect(text.indexOf("Respondendo à mensagem de")).toBe(1); // prefixo primeiro
+    expect(text).toContain("olha a imagem");
+    expect(text).toContain("media-123e4567");
+    expect(text).toContain("[a mensagem citada continha mídia: image/png]");
+  });
+});
