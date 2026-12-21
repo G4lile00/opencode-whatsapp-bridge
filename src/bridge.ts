@@ -345,6 +345,22 @@ export function startBridge(deps: {
 
   const EMPTY_REPLY_TEXT = "OpenCode respondeu sem conteúdo de texto — verifique os logs do bridge.";
 
+  /**
+   * Contexto de reply (feat/quoted-context-reply): prefixo textual do prompt
+   * quando a mensagem do dono é RESPOSTA a outra mensagem. A mídia citada
+   * NUNCA é baixada — vai só como indicação textual. Aplicado aos caminhos
+   * text E media (sempre presente no prompt da sessão OpenCode).
+   */
+  function quotedPromptPrefix(quoted: NonNullable<InboundMessage["quoted"]>): string {
+    const who = quoted.senderJid !== undefined && quoted.senderJid !== "" ? quoted.senderJid : "desconhecido";
+    const body =
+      quoted.text !== "" ? `"${quoted.text}"` : "(mensagem citada indisponível ou sem texto)";
+    const media = quoted.hasMedia
+      ? ` [a mensagem citada continha mídia${quoted.mediaMimetype !== undefined ? `: ${quoted.mediaMimetype}` : ""}]`
+      : "";
+    return `[Respondendo à mensagem de ${who}: ${body}]${media}\n\n`;
+  }
+
   /** Prompt pronto para a fila: só texto OU texto + anexo de mídia. */
   type PreparedPrompt =
     | { kind: "text"; text: string }
@@ -360,7 +376,8 @@ export function startBridge(deps: {
    * Falha tipada → fallback com mensagem clara (nunca silêncio).
    */
   async function prepareMedia(msg: InboundMessage): Promise<PreparedPrompt | null> {
-    if (msg.media === undefined) return { kind: "text", text: msg.text };
+    const quotedPrefix = msg.quoted !== undefined ? quotedPromptPrefix(msg.quoted) : "";
+    if (msg.media === undefined) return { kind: "text", text: quotedPrefix + msg.text };
     if (media === undefined) {
       logger?.warn({ chatJid: msg.chatJid, id: msg.id }, "mídia recebida sem serviço de mídia configurado");
       await sendTo(msg.chatJid, mediaFallbackMessage("disabled"));
@@ -372,7 +389,11 @@ export function startBridge(deps: {
         { chatJid: msg.chatJid, id: msg.id, path: attachment.path, frames: attachment.frames?.length ?? 0 },
         "mídia salva para prompt",
       );
-      return { kind: "media", attachment, promptText: msg.text + mediaPromptAddendum(attachment) };
+      return {
+        kind: "media",
+        attachment,
+        promptText: quotedPrefix + msg.text + mediaPromptAddendum(attachment),
+      };
     } catch (err) {
       if (err instanceof MediaTooLargeError) {
         logger?.warn({ err, chatJid: msg.chatJid }, "mídia excede limite de tamanho");
