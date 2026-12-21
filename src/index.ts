@@ -22,6 +22,7 @@ import { MediaService } from "./media.js";
 import { loadConfig } from "./config.js";
 import { SentIds } from "./sent-ids.js";
 import { BridgeStore } from "./store.js";
+import { HistoryPusher, MessageLogger } from "./message-log.js";
 import type { PermissionDecision, PermissionEvent } from "./types.js";
 import { GroupPermissionHandler } from "./permissions.js";
 import { WahaAdapter, WahaClient } from "./waha-client.js";
@@ -737,12 +738,20 @@ export async function main(opts: {
       language: config.whisper.language,
     },
   });
-  const bridge = startBridge({ config, store, adapter, opencode, permissions, commands, sentIds, media, logger });
+  // Log de mensagens (rag-historico, W5/W6): SQLite sempre; push ao history
+  // só com HISTORY_URL configurado (vazio = desativado, default seguro).
+  const historyPusher = new HistoryPusher({ url: config.historyUrl, logger });
+  const messageLog = new MessageLogger(store, historyPusher, logger);
+  if (config.historyUrl === "") {
+    logger.info("history push desativado (HISTORY_URL vazio) — log só no SQLite");
+  }
+  const bridge = startBridge({ config, store, adapter, opencode, permissions, commands, sentIds, media, messageLog, logger });
   reloadHook.fn = bridge.reloadSession;
   logger.info("bridge iniciado");
   return {
     stop: async () => {
       await bridge.stop();
+      await historyPusher.stop(); // flush best-effort do que ficou na fila
       store.close();
     },
   };
