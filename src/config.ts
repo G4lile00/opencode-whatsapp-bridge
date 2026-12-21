@@ -58,6 +58,12 @@ export type Config = {
    * comportamento atual (addendum pedindo transcrição ao agente).
    */
   whisper: WhisperConfig;
+  /**
+   * URL base do serviço opencode-history (env HISTORY_URL; ex.:
+   * http://127.0.0.1:8787). Vazio/ausente (default) = push de log de
+   * mensagens DESATIVADO — o log no SQLite continua sempre.
+   */
+  historyUrl: string;
 };
 
 export type WhisperConfig = {
@@ -230,6 +236,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     ),
     promptMediaTimeoutMs: intEnv(env, "PROMPT_MEDIA_TIMEOUT_MS", 240_000),
     mediaVideoFrames: intEnv(env, "MEDIA_VIDEO_FRAMES", 3),
+    historyUrl: env.HISTORY_URL?.trim() ?? "",
     whisper: {
       enabled: boolEnv(env, "WHISPER_ENABLED"),
       timeoutMs: intEnv(env, "WHISPER_TIMEOUT_MS", 120_000),
